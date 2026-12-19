@@ -1,0 +1,14 @@
+WhatTheBridge
+Copyright 2026 The WhatTheBridge authors
+
+This product is licensed under the Apache License, Version 2.0 (see
+LICENSE).
+
+WhatTheBridge is not affiliated with, or endorsed by, WhatsApp or Meta.
+WhatsApp, Claude, ChatGPT and Muse are names and trademarks of their
+owners; they are named only to say what this software works with.
+
+It does not contain the WhatsApp bridge it works with. That bridge is a
+separate project by another author (StephanMeijer/whatsapp-mcp,
+Mozilla Public License 2.0). quickstart/compose.yaml builds it on your
+machine from its own source.

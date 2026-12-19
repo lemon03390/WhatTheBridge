@@ -1,0 +1,6 @@
+# The installation itself: settings, keys, the WhatsApp session and
+# the message archive. Never part of the repository.
+.env
+.env.*
+data/
+.setup.*

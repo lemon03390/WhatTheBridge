@@ -1,0 +1,115 @@
+# One WhatsApp account for your own AI assistants, on your own machine.
+#
+#   ./setup.sh init <public-address>     once
+#   docker compose up -d --build
+#   ./setup.sh pair
+#
+# See README.md. The values with ${…} come from the file .env that
+# setup.sh writes. Nothing secret is in this file. (The output of
+# "docker compose config" does hold a secret: the bridge's token.)
+
+# The name of the project: the containers and the network are named
+# after it, whatever the directory is called.
+name: whatthebridge-quickstart
+
+services:
+  # The WhatsApp bridge: a separate project by another author
+  # (StephanMeijer/whatsapp-mcp, MPL-2.0), built here from its own
+  # source at one fixed commit. This build was run and its bridge
+  # worked with this Gateway up to the QR code (see README.md).
+  # Nobody of this project has audited that source. The build also
+  # downloads the Go modules and base images that the source names.
+  # It links to WhatsApp as a linked device. It is not an official
+  # WhatsApp client.
+  bridge:
+    build:
+      context: https://github.com/StephanMeijer/whatsapp-mcp.git#cae6b92eb3d750957beebf4b7d7f64c8033f9097
+    image: local/whatsapp-mcp:quickstart-cae6b92
+    restart: unless-stopped
+    user: "${GATEWAY_UID:?run ./setup.sh init first}:${GATEWAY_GID:?run ./setup.sh init first}"
+
+    # The token that only the Gateway knows. The same file is the
+    # Gateway's copy.
+    env_file:
+      - ./data/secrets/friend-a.env
+
+    environment:
+      # The port of the Gateway's first account slot. Not published:
+      # only the Gateway reaches the bridge, over the network of this
+      # file.
+      WHATSAPP_MCP_ADDR: "0.0.0.0:18101"
+      WHATSAPP_MCP_READ_ONLY: "false"
+      WHATSAPP_MCP_ENABLE_GROUP_ADMIN: "true"
+      WHATSAPP_MCP_EXPIRE_DISAPPEARING: "true"
+      WHATSAPP_MCP_LOG_LEVEL: "warn"
+      DATABASE_URL: "sqlite:///data/whatsapp.db"
+
+    # The WhatsApp session and the message archive. Keep it as you
+    # keep a password, and on a disk of this machine: a database on a
+    # network share can break.
+    volumes:
+      - ./data/bridge:/data
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  gateway:
+    build:
+      context: ..
+    image: local/whatthebridge-gateway:quickstart
+    restart: unless-stopped
+    user: "${GATEWAY_UID:?run ./setup.sh init first}:${GATEWAY_GID:?run ./setup.sh init first}"
+    depends_on:
+      - bridge
+
+    environment:
+      # No OAuth sign-in: the connector key is the only way in.
+      WHATTHEBRIDGE_OAUTH: "off"
+      # Nothing here starts the bridge anew for a QR code. The
+      # assistant's tool and the QR page say so, and name
+      # "./setup.sh pair".
+      WHATTHEBRIDGE_PAIRING_HELPER: "off"
+      WHATTHEBRIDGE_PUBLIC_ORIGIN: ${GATEWAY_PUBLIC_ORIGIN:?run ./setup.sh init first}
+      # Inside the container, on all its interfaces. Who can reach it
+      # from outside is decided by "ports" below.
+      WHATTHEBRIDGE_LISTEN_HOST: "0.0.0.0"
+      WHATTHEBRIDGE_BRIDGE_HOST: "bridge"
+      WHATTHEBRIDGE_REGISTRY_PATH: "/config/accounts.json"
+      WHATTHEBRIDGE_STATE_DIR: "/state"
+
+    volumes:
+      - ./data/config:/config:ro
+      - ./data/secrets:/opt/whatthebridge/secrets:ro
+      - ./data/state:/state
+
+    ports:
+      - "${GATEWAY_LISTEN:-127.0.0.1:18080}:18080"
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

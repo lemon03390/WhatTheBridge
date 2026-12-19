@@ -1,0 +1,31 @@
+node_modules
+dist
+.git
+.env*
+secrets
+data
+*.db
+*.sqlite*
+*.pem
+*.key
+*.log
+coverage
+*.env
+*.env.*
+*.p12
+*.pfx
+
+accounts.json
+credentials.json
+*.config
+__pycache__/
+*.pyc
+
+# The single installation of quickstart/: its settings, keys, WhatsApp
+# session and message archive never go into a build. Neither does a
+# set-up that was cut off (.setup.<number>).
+quickstart/.env
+quickstart/data
+**/.env*
+**/data
+**/.setup.*
