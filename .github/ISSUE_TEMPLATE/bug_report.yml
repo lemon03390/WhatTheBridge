@@ -1,0 +1,63 @@
+name: Bug report
+description: Something does not work as the guide says
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste a connector link** (`…/c/<key>/…`). It is the key to your WhatsApp account. Remove keys, tokens, telephone numbers and messages from everything you paste, and do not paste the output of `docker compose config` or `docker inspect`: it holds a token.
+
+        A security problem does not belong here: see SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The "version" in the answer of `curl http://localhost:18080/livez`, or the newest entry of CHANGELOG.md.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and processor
+      placeholder: "macOS 15, Apple silicon / Ubuntu 24.04, Intel"
+    validations:
+      required: true
+  - type: input
+    id: docker
+    attributes:
+      label: Docker version
+      description: The output of `docker version --format '{{.Server.Version}}'` and `docker compose version`.
+    validations:
+      required: true
+  - type: dropdown
+    id: level
+    attributes:
+      label: Level
+      options:
+        - core
+        - extended
+        - full
+        - not set up yet
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What the command printed
+      description: What `./setup.sh` or Docker printed. **Remove every connector link and key first.**
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you did, what you expected, and what happened
+    validations:
+      required: true
+  - type: checkboxes
+    id: keys
+    attributes:
+      label: Before you send
+      options:
+        - label: I removed every connector link, key, token, telephone number and message from this report.
+          required: true

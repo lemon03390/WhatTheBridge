@@ -6,7 +6,8 @@ LICENSE).
 
 WhatTheBridge is not affiliated with, or endorsed by, WhatsApp or Meta.
 WhatsApp, Claude, ChatGPT and Muse are names and trademarks of their
-owners; they are named only to say what this software works with.
+owners; they are named only to say which products this software is
+meant for. README.md says what was tried.
 
 It does not contain the WhatsApp bridge it works with. That bridge is a
 separate project by another author (StephanMeijer/whatsapp-mcp,

@@ -1276,3 +1276,39 @@ test("Only a plain host of an Origin header reaches the log", async () => {
     assert.ok(!fixture.observableText().includes(key));
   });
 });
+
+test("HEAD requests to a connector link do not use up the account's slots", async () => {
+  await withFixture(async fixture => {
+    const key = give(fixture, "friend-a");
+
+    for (let i = 0; i < 8; i++) {
+      const head = await fixture.request(`/c/${key}/mcp`, {
+        method: "HEAD"
+      });
+
+      // The answer of the MCP handler to a method it does not
+      // serve, without its body.
+      assert.equal(head.status, 405, `HEAD ${i + 1}`);
+      assert.equal(head.headers.get("Content-Type"), "application/json");
+      assert.equal(head.body, null);
+    }
+
+    assert.equal((await post(fixture, `/c/${key}/mcp`)).status, 200);
+  });
+});
+
+test("GET and DELETE on a connector link keep their answer and its body", async () => {
+  await withFixture(async fixture => {
+    const key = give(fixture, "friend-a");
+
+    for (const method of ["GET", "DELETE"]) {
+      const response = await fixture.request(`/c/${key}/mcp`, { method });
+
+      assert.equal(response.status, 405, method);
+
+      const body = await response.json() as { error?: unknown };
+
+      assert.ok(body.error, method);
+    }
+  });
+});

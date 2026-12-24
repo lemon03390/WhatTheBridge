@@ -19,11 +19,13 @@ import {
 } from "../permissions.js";
 import type { BridgeLinkState } from "../pairing.js";
 import {
+  WHATS_NEW_LINK_TOOL,
   WHATS_NEW_TOOL,
   whatsNew,
   type WhatsNewContext
 } from "../whats-new.js";
 import { GATEWAY_VERSION } from "../version.js";
+import { errorFields } from "../error-fields.js";
 
 export interface McpDependencies {
   listTools?: typeof listUpstreamTools;
@@ -32,16 +34,22 @@ export interface McpDependencies {
 
 // Set for an account that signs in with a connector link. It adds the
 // connect_whatsapp tool, which pairs the account's own bridge.
-export interface ConnectHooks {
+export type ConnectHooks = {
   state(): Promise<BridgeLinkState>;
-  createLink(): string;
-  // Asks the helper on the host to start the bridge anew.
-  requestCodes(): void;
-  // False: the installation has no such helper (see pairing.ts).
-  // requestCodes is then not called, and the answer says how the
-  // person starts the bridge anew.
-  helper: boolean;
-}
+} & (
+  // A named link: the tool answers the state and starts nothing.
+  | { statusOnly: true }
+  | {
+      statusOnly?: false;
+      createLink(): string;
+      // Asks the helper on the host to start the bridge anew.
+      requestCodes(): void;
+      // False: the installation has no such helper (see pairing.ts).
+      // requestCodes is then not called, and the answer says how the
+      // person starts the bridge anew.
+      helper: boolean;
+    }
+);
 
 export interface HandlerOptions extends UpstreamOptions {
   connect?: ConnectHooks;
@@ -86,8 +94,60 @@ export const CONNECT_TOOL = Object.freeze({
   }
 });
 
+// The same tool as a named link lists it.
+export const CONNECT_LINK_TOOL = Object.freeze({
+  ...CONNECT_TOOL,
+  description:
+    "Check that the user's WhatsApp is linked to this connector. " +
+    "This connector link cannot start linking: when WhatsApp is not " +
+    "connected, the answer says what the owner of the installation " +
+    "does."
+});
+
+const OWNER_LINKS =
+  "WhatsApp is not connected. This connector link cannot start " +
+  "linking. The owner of the installation links WhatsApp: run " +
+  "./setup.sh pair in the directory quickstart on the machine that " +
+  "runs the Gateway, or ask through the first link.\n" +
+  "WhatsApp 未連接。這條連結不能開始連結帳戶。請安裝的擁有者在運行 " +
+  "Gateway 的電腦上進入 quickstart 目錄並執行 ./setup.sh pair，或用" +
+  "第一條連結處理。";
+
+// Put before the answer of connect_whatsapp when the bridge does not
+// answer at all.
+const UNREACHABLE_NOTE =
+  "The WhatsApp bridge cannot be reached right now. It may be " +
+  "starting: wait a minute and try again. If it stays so, ask the " +
+  "person who runs the Gateway to check that the bridge is running. " +
+  "An account that was linked before stays linked and needs no new " +
+  "scan once the bridge runs again. The rest of this answer is for " +
+  "linking.\n" +
+  "現在連不到 WhatsApp 橋接程式。它可能正在啟動：請等一分鐘再試。" +
+  "如果一直如此，請負責運行 Gateway 的人檢查橋接程式是否在運行。" +
+  "以前已連結的帳戶，橋接程式恢復後仍是已連結，不用重新掃描。" +
+  "以下是連結帳戶的步驟。\n\n";
+
+// Put after the description of connect_whatsapp when it is listed
+// alone because the list of the bridge could not be had: an
+// assistant that sees no chat tools then knows why.
+const UNLISTED_NOTE =
+  " When this list was made, the WhatsApp bridge could not be " +
+  "reached, so the chat tools are not listed. Tell the user that; " +
+  "call this tool for what to do, and refresh the connector once " +
+  "the bridge runs again.";
+
+// The bridge tools that only read: nothing in WhatsApp changes when
+// one of them fails, and it can be called again.
+const READ_FAILED =
+  "The read failed: the WhatsApp bridge could not be reached or " +
+  "gave no usable answer. Nothing in WhatsApp was changed, and the " +
+  "call can be tried again. If it keeps failing, tell the user to " +
+  "ask the person who runs the Gateway to check that the bridge is " +
+  "running.";
+
 async function connectWhatsApp(hooks: ConnectHooks) {
   const state = await hooks.state();
+  const note = state === "unreachable" ? UNREACHABLE_NOTE : "";
 
   if (state === "linked") {
     return {
@@ -100,6 +160,12 @@ async function connectWhatsApp(hooks: ConnectHooks) {
     };
   }
 
+  if (hooks.statusOnly) {
+    return {
+      content: [{ type: "text" as const, text: note + OWNER_LINKS }]
+    };
+  }
+
   if (state !== "pairing" && !hooks.helper) {
     const link = hooks.createLink();
 
@@ -107,6 +173,7 @@ async function connectWhatsApp(hooks: ConnectHooks) {
       content: [{
         type: "text" as const,
         text:
+          note +
           "The WhatsApp bridge offers no QR code now: it offers one " +
           "only for a few minutes after it starts, and nothing in " +
           "this installation starts it anew. Ask the user to do this " +
@@ -142,6 +209,7 @@ async function connectWhatsApp(hooks: ConnectHooks) {
     content: [{
       type: "text" as const,
       text:
+        note +
         "Ask the user to open this link on a computer or tablet " +
         "(not on the phone that scans) within 15 minutes, then in " +
         "WhatsApp on the phone: Settings > Linked devices > Link a " +
@@ -188,7 +256,11 @@ export function createWhatTheBridgeMcpHandler(
     server.setRequestHandler(
       "tools/list",
       async () => {
-        const extra = options.connect ? [CONNECT_TOOL] : [];
+        const extra = !options.connect
+          ? []
+          : options.connect.statusOnly
+            ? [CONNECT_LINK_TOOL]
+            : [CONNECT_TOOL];
 
         try {
           const result = await listTools(options);
@@ -206,9 +278,12 @@ export function createWhatTheBridgeMcpHandler(
             name => !offered.has(name)
           );
 
+          // The words go by the link of this request (whats-new.ts).
           const whatsNewTool =
             options.whatsNew && lacking.length === 0
-              ? [WHATS_NEW_TOOL]
+              ? [options.whatsNew.link
+                  ? WHATS_NEW_LINK_TOOL
+                  : WHATS_NEW_TOOL]
               : [];
 
           if (options.whatsNew && lacking.length > 0) {
@@ -226,16 +301,22 @@ export function createWhatTheBridgeMcpHandler(
               ...bridgeTools
             ]
           };
-        } catch {
+        } catch (error) {
           console.warn(JSON.stringify({
             event: "mcp_tools_list_failed",
-        ...requestLogFields(),
+            ...requestLogFields(),
+            ...errorFields(error)
           }));
 
           // A friend's bridge that is not reachable still offers
           // the way to connect.
           if (extra.length > 0) {
-            return { tools: extra };
+            return {
+              tools: extra.map(tool => ({
+                ...tool,
+                description: tool.description + UNLISTED_NOTE
+              }))
+            };
           }
 
           throw new Error(
@@ -288,11 +369,7 @@ export function createWhatTheBridgeMcpHandler(
               event: "mcp_tool_execution_failed",
               ...requestLogFields(),
               tool: WHATS_NEW_TOOL.name,
-              error: error instanceof UpstreamError
-                ? error.code
-                : error instanceof Error
-                  ? error.name
-                  : "unknown"
+              ...errorFields(error)
             }));
 
             return {
@@ -301,7 +378,10 @@ export function createWhatTheBridgeMcpHandler(
                 type: "text",
                 text:
                   "The new messages could not be read. Call again. " +
-                  "If messages seem to be missing afterwards, call " +
+                  "The WhatsApp bridge could not be reached or gave no " +
+                  "usable answer; if it keeps failing, the person who " +
+                  "runs the Gateway should check that the bridge is " +
+                  "running. If messages seem to be missing afterwards, call " +
                   "with repeat true."
               }]
             };
@@ -327,20 +407,26 @@ export function createWhatTheBridgeMcpHandler(
             name,
             args ?? {}
           );
-        } catch {
+        } catch (error) {
+          // The name passed the permission check: it is one of the
+          // names of permissions.ts.
           console.warn(JSON.stringify({
             event: "mcp_tool_execution_failed",
-        ...requestLogFields(),
+            ...requestLogFields(),
+            tool: name,
+            ...errorFields(error)
           }));
 
           return {
             isError: true,
             content: [{
               type: "text",
-              text:
-                "Tool execution failed. " +
-                "The operation outcome may be " +
-                "unknown. Do not automatically retry."
+              // The levels below full hold the reading tools only.
+              text: isToolAllowed(name, "extended")
+                ? READ_FAILED
+                : "Tool execution failed. " +
+                  "The operation outcome may be " +
+                  "unknown. Do not automatically retry."
             }]
           };
         }
@@ -355,13 +441,19 @@ export function createWhatTheBridgeMcpHandler(
   });
 
   return {
+    // parsedBody: the JSON of the request body, from a caller that
+    // has read it already. The body is then not read here.
     fetch(
       request: Request,
-      options: HandlerOptions
+      options: HandlerOptions,
+      parsedBody?: unknown
     ): Promise<Response> {
       return context.run(
         { ...options },
-        () => handler.fetch(request)
+        () => handler.fetch(
+          request,
+          parsedBody === undefined ? undefined : { parsedBody }
+        )
       );
     },
 

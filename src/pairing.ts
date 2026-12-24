@@ -5,7 +5,9 @@
 // bridge's current pairing code and reloads itself. The token is
 // random, lives 15 minutes, is kept only in memory (as a SHA-256) and
 // belongs to one instance. It gives nothing but the pairing code of
-// that instance.
+// that instance. It is bound to the connector key that asked for it
+// (the key's SHA-256, never the key): the page asks, each time it is
+// served, whether that key still opens the account (app.ts).
 //
 // A bridge offers codes for a few minutes after it starts, then stops
 // ("pairing ended"). The Gateway cannot restart a bridge. It logs a
@@ -20,6 +22,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 
+import { errorFields } from "./error-fields.js";
 import { requestLogFields } from "./request-context.js";
 import {
   bridgeHealthUrl,
@@ -55,11 +58,17 @@ function digest(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
+export interface PairingLink {
+  instance: InstanceName;
+  // The SHA-256 of the connector key that asked for the page.
+  keySha256: string;
+}
+
 export function createPairing(deps: PairingDependencies) {
   const now = deps.now ?? Date.now;
   const links = new Map<
     string,
-    { instance: InstanceName; expiresAt: number }
+    PairingLink & { expiresAt: number }
   >();
   const lastRequest = new Map<InstanceName, number>();
 
@@ -69,6 +78,19 @@ export function createPairing(deps: PairingDependencies) {
     for (const [key, link] of links) {
       if (link.expiresAt <= time) links.delete(key);
     }
+  }
+
+  // Why the state of a bridge could not be told.
+  function unknownState(
+    instance: InstanceName,
+    fields: Record<string, unknown>
+  ) {
+    console.warn(JSON.stringify({
+      event: "bridge_state_unknown",
+      ...requestLogFields(),
+      instance,
+      ...fields
+    }));
   }
 
   async function state(
@@ -89,13 +111,23 @@ export function createPairing(deps: PairingDependencies) {
       if (response.status === 200 && body === "pairing") return "pairing";
       if (response.status === 503) return "ended";
 
+      unknownState(instance, {
+        error: "unexpected_answer",
+        status: response.status
+      });
+
       return "unreachable";
-    } catch {
+    } catch (error) {
+      unknownState(instance, errorFields(error));
+
       return "unreachable";
     }
   }
 
-  function createLink(instance: InstanceName): string {
+  function createLink(
+    instance: InstanceName,
+    keySha256: string
+  ): string {
     prune();
 
     // Bounded: a client that calls the tool in a loop cannot grow
@@ -112,20 +144,21 @@ export function createPairing(deps: PairingDependencies) {
 
     links.set(digest(token), {
       instance,
+      keySha256,
       expiresAt: now() + LINK_TTL_MS
     });
 
     return `${deps.origin}/qr/${token}`;
   }
 
-  function lookup(token: string): InstanceName | null {
+  function lookup(token: string): PairingLink | null {
     if (!LINK_TOKEN_PATTERN.test(token)) return null;
 
     const link = links.get(digest(token));
 
     if (!link || link.expiresAt <= now()) return null;
 
-    return link.instance;
+    return { instance: link.instance, keySha256: link.keySha256 };
   }
 
   // Ask the root helper for fresh codes. At most one request for an

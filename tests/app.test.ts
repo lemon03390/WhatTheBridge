@@ -569,6 +569,43 @@ function setupSlowGateway() {
   return { gateway, streams, request };
 }
 
+test("A HEAD request gives its slot back at once", async () => {
+  const g = setupSlowGateway();
+  const responses: Response[] = [];
+
+  try {
+    // Hono answers HEAD by running the route and dropping the body:
+    // nothing ever reads or cancels the stream of the handler.
+    for (let i = 0; i < 6; i++) {
+      const head = await g.gateway.app.request("/mcp", {
+        method: "HEAD",
+        headers: { Authorization: "Bearer token-a" }
+      });
+
+      assert.equal(head.status, 200, `HEAD ${i + 1}`);
+      assert.equal(head.body, null);
+      assert.equal(
+        head.headers.get("Content-Type"),
+        "text/event-stream"
+      );
+      // The handler's stream was cancelled, not left open.
+      assert.throws(() => g.streams[i]!.enqueue(new Uint8Array(1)));
+    }
+
+    // The quota is whole again, and no larger than it was.
+    for (let i = 0; i < 4; i++) {
+      const r = await g.request();
+      assert.equal(r.status, 200);
+      responses.push(r);
+    }
+
+    assert.equal((await g.request()).status, 429);
+  } finally {
+    await Promise.all(responses.map(r => r.body?.cancel()));
+    await g.gateway.close();
+  }
+});
+
 test("V2 rejects fifth concurrent request", async () => {
   const g = setupSlowGateway();
 

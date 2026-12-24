@@ -86,6 +86,16 @@ export function connectorFileName(
   return `${instance}.connector`;
 }
 
+// The named links of an instance (see links.ts). Written by
+// ./setup.sh link; an instance without the file has none.
+export function linksFileName(
+  instance: InstanceName
+): string {
+  port(instance);
+
+  return `${instance}.links`;
+}
+
 export function credentialFileName(
   instance: InstanceName
 ): string {

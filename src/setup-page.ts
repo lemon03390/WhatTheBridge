@@ -8,15 +8,16 @@
 // The page is for the holder of the key: it shows the key. It has
 // the same headers as the QR page (no script, no outside resource,
 // no referrer, no cache, no index). The buttons are plain links to
-// the AI clients. The Claude and Muse links carry the connector
-// address to that client, which is what adding a connector there
-// does; the ChatGPT link does not need it and does not carry it.
+// the AI clients. No link carries the connector address or the key:
+// an address of another site goes into the browser history and that
+// site's logs. The person copies the text and pastes it there.
 //
 // The button addresses are the ones that the clients accept for a
 // filled-in start (a client can change
 // them). When one stops working, the text under it still does.
 
 import { renderPage } from "./pairing.js";
+import type { PermissionLevel } from "./permissions.js";
 
 export interface SetupPageInput {
   // https://<public name>/c/<key>/mcp
@@ -31,6 +32,14 @@ export interface SetupPageInput {
   // a confirmed "linked" is true; any doubt is false, and the page
   // then shows the connect steps.
   linked: boolean;
+  // A named link (see links.ts): its name, its level and what it can
+  // do now (the lower of its level and the account's). Not given for
+  // the first link. The page names no other link.
+  named?: {
+    name: string;
+    level: PermissionLevel;
+    now: PermissionLevel;
+  };
 }
 
 // The text that makes Muse build the connector; {link} stands for
@@ -65,19 +74,17 @@ export function chatgptPrompt(): string {
   ].join("\n");
 }
 
-export function claudeAddUrl(link: string): string {
+export function claudeAddUrl(): string {
   const query = new URLSearchParams({
     modal: "add-custom-connector",
-    connectorName: "WhatsApp",
-    connectorUrl: link
+    connectorName: "WhatsApp"
   });
 
   return `https://claude.ai/customize/connectors?${query.toString()}`;
 }
 
-export function museOpenUrl(link: string): string {
-  return "https://muse.ai/chat?prompt=" +
-    encodeURIComponent(musePrompt(link));
+export function museOpenUrl(): string {
+  return "https://muse.ai/chat";
 }
 
 export function chatgptOpenUrl(): string {
@@ -104,14 +111,60 @@ function copy(text: string): string {
   return `<pre class="copy">${escapeHtml(text)}</pre>`;
 }
 
+// What a level does: [Chinese, English].
+const LEVEL_WORDS: Record<PermissionLevel, [string, string]> = {
+  core: ["只讀，不會傳送或更改任何內容", "read only: nothing is sent or changed"],
+  extended: [
+    "只讀，不會傳送或更改任何內容；可看媒體、聯絡人和群組",
+    "read only: nothing is sent or changed; with media, contacts and groups"
+  ],
+  full: [
+    "AI 可以用你的名義傳送、修改和刪除",
+    "the assistant can also send, edit and delete as you"
+  ]
+};
+
+function namedCard(named: NonNullable<SetupPageInput["named"]>): string {
+  const name = escapeHtml(named.name);
+  const level = escapeHtml(named.level);
+  const [zh, en] = LEVEL_WORDS[named.now];
+  const lower = named.now !== named.level;
+
+  return `<div class="card"><h2>這條連結：${name}<br>` +
+    `<span class="en">This link: ${name}</span></h2>` +
+    `<p>權限：${level}` +
+    (lower ? `。帳戶的權限較低，現在：${escapeHtml(named.now)}` : "") +
+    `（${zh}）<br><span class="en">Level: ${level}` +
+    (lower
+      ? `. The account allows less. Now: ${escapeHtml(named.now)}`
+      : "") +
+    ` (${en}).</span></p>` +
+    "<p>排程任務要有自己的閱讀位置時，叫它以 reader「任務名稱」呼叫 " +
+    "whats_new。<br><span class=\"en\">For a scheduled task that needs " +
+    "its own place: call whats_new with reader " +
+    `${escapeHtml("<task name>")}.</span></p></div>`;
+}
+
 export function pageSetup(input: SetupPageInput): string {
-  const { link, headerUrl, key, owner, linked } = input;
+  const { link, headerUrl, key, owner, linked, named } = input;
+
+  // A named link cannot start a pairing (see mcp/server.ts).
+  const ownerLinks =
+    "<div class=\"card\"><h2>加好之後：連結 WhatsApp</h2>" +
+    "<p>WhatsApp 未連接。這條連結不能開始連結帳戶。請安裝的擁有者在" +
+    "運行 Gateway 的電腦上執行 <code>./setup.sh pair</code>，或用" +
+    "第一條連結。<br><span class=\"en\">WhatsApp is not connected. " +
+    "This link cannot start linking. The owner of the installation " +
+    "runs <code>./setup.sh pair</code>, or uses the first link." +
+    "</span></p></div>";
 
   const after = owner || linked
     ? "<div class=\"card\"><h2>之後</h2><p>你的 WhatsApp 已經連接。" +
       "直接問 AI「我的 WhatsApp 連線狀態」。<br>" +
       "<span class=\"en\">Your WhatsApp is linked already: ask for " +
       "the connection status.</span></p></div>"
+    : named
+    ? ownerLinks
     : "<div class=\"card\"><h2>加好之後：連結 WhatsApp</h2>" +
       "<p>1. 對 AI 說「連接我的 WhatsApp」。<br>" +
       "2. AI 會給你一條 QR 頁的連結。用<strong>電腦或平板</strong>" +
@@ -129,33 +182,40 @@ export function pageSetup(input: SetupPageInput): string {
     "like a password. Do not forward it, and take no screenshot." +
     "</span></p></div>" +
 
+    (named ? namedCard(named) : "") +
+
     "<div class=\"card\"><h2>Claude</h2>" +
+    "<p>1. 複製下面的網址。<br>2. 按按鈕，把網址貼到網址欄，按" +
+    "「Add」，再按「Connect」。用網頁版或電腦版加一次，手機 App " +
+    "之後也可以用。<br><span class=\"en\">1. Copy the address below. " +
+    "2. Press the button, paste it into the URL field, press Add, " +
+    "then Connect. Add it once on the web or the desktop app; the " +
+    "phone app can use it afterwards.</span></p>" +
+    copy(link) +
     button(
-      claudeAddUrl(link), "在 Claude 加入（已填好）", "Add to Claude"
+      claudeAddUrl(), "開啟 Claude 加入連接器", "Add to Claude"
     ) +
-    "<p>按「Add」，再按「Connect」。用網頁版或電腦版加一次，手機 " +
-    "App 之後也可以用。<br><span class=\"en\">Press Add, then " +
-    "Connect. Add it once on the web or the desktop app; the phone " +
-    "app can use it afterwards.</span></p>" +
     "<p>按鈕不行的話：Customize → Connectors → Add custom connector，" +
-    "名稱填 WhatsApp，網址貼下面這條，登入方式選「No sign-in」。" +
+    "名稱填 WhatsApp，網址貼上面那條，登入方式選「No sign-in」。" +
     "<br><span class=\"en\">If the button does not work: Customize " +
-    "→ Connectors → Add custom connector, name WhatsApp, this " +
-    "address, sign-in \"No sign-in\".</span></p>" +
-    copy(link) + "</div>" +
+    "→ Connectors → Add custom connector, name WhatsApp, the " +
+    "address above, sign-in \"No sign-in\".</span></p></div>" +
 
     "<div class=\"card\"><h2>Meta Muse</h2>" +
-    button(
-      museOpenUrl(link), "開啟 Muse（訊息已寫好）", "Open Muse"
-    ) +
-    "<p>送出已寫好的訊息。如果 Muse 要求 API key，貼上這一頁最下面" +
-    "的 key。<br><span class=\"en\">Send the message that is " +
-    "written already. If Muse asks for an API key, paste the key " +
-    "from the end of this page.</span></p>" +
-    "<p>按鈕不行的話，把下面四行貼到 Muse 的新對話：<br>" +
-    "<span class=\"en\">If the button does not work, paste these " +
-    "four lines into a new chat:</span></p>" +
-    copy(musePrompt(link)) + "</div>" +
+    "<p>1. 複製下面四行。<br>2. 按按鈕開啟 Muse，貼到新對話後送出。" +
+    "<br><span class=\"en\">1. Copy the four lines below. 2. Press " +
+    "the button to open Muse, paste them into a new chat and send." +
+    "</span></p>" +
+    copy(musePrompt(link)) +
+    button(museOpenUrl(), "開啟 Muse", "Open Muse") +
+    "<p><strong>這四行含有你的 key</strong>，送出後會留在 Muse 的" +
+    "對話紀錄裡。不要分享或匯出那段對話；如果分享了，請換一條新的 " +
+    "key。<br><span class=\"en\"><strong>These four lines hold your " +
+    "key</strong>, and they stay in the chat history of Muse. Do not " +
+    "share or export that chat; if you did, get a new key.</span></p>" +
+    "<p>如果 Muse 要求 API key，貼上這一頁最下面的 key。<br>" +
+    "<span class=\"en\">If Muse asks for an API key, paste the key " +
+    "from the end of this page.</span></p></div>" +
 
     "<div class=\"card\"><h2>ChatGPT</h2>" +
     button(

@@ -13,7 +13,7 @@ test("GATEWAY_VERSION matches package.json and package-lock.json", () => {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
 
-  assert.equal(GATEWAY_VERSION, "0.7.1");
+  assert.equal(GATEWAY_VERSION, "0.8.0");
   assert.equal(pkg.version, GATEWAY_VERSION);
   assert.equal(lock.version, GATEWAY_VERSION);
   assert.equal(lock.packages[""].version, GATEWAY_VERSION);

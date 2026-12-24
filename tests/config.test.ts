@@ -607,7 +607,9 @@ test("OAuth off: an oversized body to /mcp is an unknown path too", async () => 
     await gateway.close();
   }
 
-  // With OAuth on the limit of /mcp is in force, as before.
+  // With OAuth on, a caller without a sign-in is asked for one before
+  // the body is looked at. (The limit for a signed-in caller:
+  // request-limits.test.ts.)
   const guarded = appWithOauth(true);
 
   try {
@@ -620,7 +622,7 @@ test("OAuth off: an oversized body to /mcp is an unknown path too", async () => 
       body: "{}"
     });
 
-    assert.equal(response.status, 413);
+    assert.equal(response.status, 401);
   } finally {
     await guarded.close();
   }

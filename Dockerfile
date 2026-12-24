@@ -3,7 +3,7 @@
 # WhatTheBridge Gateway runtime image.
 #
 # Multi-stage build:
-#   build      Node 22 Debian 13 slim: npm ci, typecheck, tests, tsc.
+#   build      Node 22 Debian 13 slim: npm ci, typecheck, tsc.
 #   prod-deps  production dependencies only (npm ci --omit=dev).
 #   runtime    distroless Node 22 on Debian 13: no shell, no package
 #              manager, no npm/npx/corepack. Only dist/, the production
@@ -29,8 +29,10 @@ COPY tests ./tests
 # single installation. Not copied into the runtime image.
 COPY quickstart ./quickstart
 
+# The tests are not run here: a build is for using the program.
+# They run in development; the CI workflow of the repository is
+# set to run them.
 RUN npm run typecheck
-RUN npm test
 RUN npm run build
 
 FROM build AS prod-deps
@@ -41,7 +43,7 @@ RUN npm ci --omit=dev --ignore-scripts \
 
 FROM ${RUNTIME_BASE} AS runtime
 
-ARG GATEWAY_VERSION=0.7.1
+ARG GATEWAY_VERSION=0.8.0
 ARG VCS_REF=unknown
 
 LABEL org.opencontainers.image.title="whatthebridge-gateway" \

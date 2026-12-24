@@ -296,6 +296,8 @@ CHATS=$(call "$KEY" list_chats '{}')
 check "a bridge tool answers through the Gateway" "$(printf '%s' "$CHATS" | field 'd["result"].get("isError", False)')" False
 
 say "== 6. the level"
+check "init with no level: no sending" "$(has_tool "$(tool_names "$KEY")" send_message)" no
+(cd "$T" && sh ./setup.sh level full > /dev/null 2>&1)
 check "level full: the assistant can send" "$(has_tool "$(tool_names "$KEY")" send_message)" yes
 (cd "$T" && sh ./setup.sh level core > "$T/level.out" 2>&1)
 check "setup.sh level core" "$?" 0
@@ -339,19 +341,60 @@ NEW=$(sed -n "s#^ *$ORIGIN/c/\([^/]*\)/mcp\$#\1#p" "$T/newkey.out" | head -1)
 check "the old key opens nothing, with no restart" "$(status "/c/$KEY/setup")" 404
 check "the new key opens the page, with no restart" "$(status "/c/$NEW/setup")" 200
 
-say "== 9. restart"
+say "== 9. a link for each assistant"
+(cd "$T" && sh ./setup.sh link add reader > "$T/link-add.out" 2> "$T/link-add.err")
+check "setup.sh link add" "$?" 0
+NAMED=$(sed -n "s#^ *$ORIGIN/c/\([^/]*\)/mcp\$#\1#p" "$T/link-add.out" | head -1)
+check "link add printed a key of 43 signs" "${#NAMED}" 43
+check "the set-up page of the link, with no restart" "$(status "/c/$NAMED/setup")" 200
+curl -sS -m 15 "$ORIGIN/c/$NAMED/setup" > "$T/link-page.html"
+check "the page names the link" "$(grep -c 'This link: reader' "$T/link-page.html" | some)" yes
+TOOLS=$(tool_names "$NAMED")
+check "a core link under a full account: no sending" "$(has_tool "$TOOLS" send_message)" no
+check "a core link: reading" "$(has_tool "$TOOLS" list_chats)" yes
+SEND=$(call "$NAMED" send_message '{"recipient":"10000000002","message":"x"}')
+check "a core link: a call to send is refused" \
+    "$(printf '%s' "$SEND" | field '"error" in d or bool(d["result"].get("isError"))')" True
+LOOK=$(call "$NAMED" whats_new '{}')
+check "whats_new on a link: the reader is the link's name" \
+    "$(printf '%s' "$LOOK" | field 'd["result"]["structuredContent"]["reader"]')" reader
+(cd "$T" && sh ./setup.sh link list > "$T/link-list.out" 2>&1)
+check "setup.sh link list" "$?" 0
+check "link list: the link and what it can do" "$(grep -c '^reader  *core  *core ' "$T/link-list.out")" 1
+(cd "$T" && sh ./setup.sh link revoke reader > "$T/link-revoke.out" 2>&1)
+check "setup.sh link revoke" "$?" 0
+check "a revoked link opens nothing, with no restart" "$(status "/c/$NAMED/setup")" 404
+check "the first link still works" "$(status "/c/$NEW/setup")" 200
+
+# The reading places: the list beside the running Gateway, then a reset,
+# which stops and starts it.
+(cd "$T" && sh ./setup.sh readers > "$T/readers.out" 2> "$T/readers.err")
+check "setup.sh readers" "$?" 0
+check "readers: the revoked link's place is listed" "$(grep -c '^reader  *reader ' "$T/readers.out")" 1
+check "readers: no hash" "$(grep -c '[0-9a-f]\{12\}' "$T/readers.out")" 0
+(cd "$T" && sh ./setup.sh readers forget reader > "$T/forget.out" 2>&1)
+check "setup.sh readers forget" "$?" 0
+wait_live
+check "the Gateway answers again after the reset" "$(status /livez)" 200
+(cd "$T" && sh ./setup.sh readers > "$T/readers2.out" 2>&1)
+check "readers: the place of the link is gone" "$(grep -c '^reader  *reader ' "$T/readers2.out")" 0
+check "readers: the first link's place stays" "$(grep -c '^default  *rehearsal ' "$T/readers2.out")" 1
+
+say "== 10. restart"
 compose restart gateway > /dev/null 2>&1
 wait_live
 LOOK=$(call "$NEW" whats_new '{"reader":"rehearsal"}')
 check "after a restart the reader has its place" "$(printf '%s' "$LOOK" | field 'd["result"]["structuredContent"]["first_look"]')" False
 check "a second set-up is refused" "$(cd "$T" && sh ./setup.sh init "$ORIGIN" > /dev/null 2>&1; echo $?)" 1
 
-say "== 10. the log"
+say "== 11. the log"
 compose logs --no-color gateway > "$T/gateway.log" 2>&1
 check "the log has the requests by key" "$(grep -c -F '/c/{key}/' "$T/gateway.log" | some)" yes
 check "the log asks no helper for codes" "$(grep -c -F 'pairing_requested' "$T/gateway.log")" 0
 check "the log has no key: the first" "$(grep -c -F "$KEY" "$T/gateway.log")" 0
 check "the log has no key: the second" "$(grep -c -F "$NEW" "$T/gateway.log")" 0
+check "the log has no key: the named link's" "$(grep -c -F "$NAMED" "$T/gateway.log")" 0
+check "the log names the named link" "$(grep -c -F '"link":"reader"' "$T/gateway.log" | some)" yes
 
 say ""
 if [ "$FAILED" -eq 0 ]; then

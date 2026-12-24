@@ -6,6 +6,7 @@ import type { MiddlewareHandler } from "hono";
 import {
   withRequestContext,
   getRequestInstance,
+  getRequestLink,
   getRequestPermission
 } from "./request-context.js";
 
@@ -66,6 +67,7 @@ export const httpLogging: MiddlewareHandler =
     let failed = false;
     let permission: ReturnType<typeof getRequestPermission> = null;
     let instance: ReturnType<typeof getRequestInstance> = null;
+    let link: ReturnType<typeof getRequestLink> = null;
 
     try {
       await withRequestContext(requestId, async () => {
@@ -74,6 +76,7 @@ export const httpLogging: MiddlewareHandler =
         } finally {
           permission = getRequestPermission();
           instance = getRequestInstance();
+          link = getRequestLink();
         }
       });
     } catch (error) {
@@ -95,6 +98,7 @@ export const httpLogging: MiddlewareHandler =
         permission,
         // The instance name, never the account subject.
         instance,
+        ...(link ? { link } : {}),
         durationMs: Math.round(
           performance.now() - started
         )

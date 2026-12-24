@@ -1,6 +1,6 @@
 {
   "name": "whatthebridge-gateway",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "A gateway that gives your own AI assistants one WhatsApp account, on your own machine",
   "scripts": {
     "test": "node --import tsx --test tests/*.test.ts",

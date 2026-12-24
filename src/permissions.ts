@@ -120,6 +120,21 @@ export function permissionFromScopes(
   return null;
 }
 
+// The lower of two levels, or null when one of them is not a level.
+export function capPermission(
+  first: PermissionLevel,
+  second: PermissionLevel
+): PermissionLevel | null {
+  const firstRank = LEVELS.indexOf(first);
+  const secondRank = LEVELS.indexOf(second);
+
+  if (firstRank < 0 || secondRank < 0) {
+    return null;
+  }
+
+  return LEVELS[Math.min(firstRank, secondRank)] ?? null;
+}
+
 export function effectivePermission(
   account: PermissionLevel,
   scopes: readonly string[]
@@ -128,14 +143,5 @@ export function effectivePermission(
 
   if (!granted) return null;
 
-  const accountRank = LEVELS.indexOf(account);
-  const grantedRank = LEVELS.indexOf(granted);
-
-  if (accountRank < 0 || grantedRank < 0) {
-    return null;
-  }
-
-  return LEVELS[
-    Math.min(accountRank, grantedRank)
-  ] ?? null;
+  return capPermission(account, granted);
 }

@@ -1,12 +1,12 @@
 import {
   requestLogFields,
   setRequestInstance,
+  setRequestLink,
   setRequestPermission
 } from "./request-context.js";
 import { createHash } from "node:crypto";
 
 import { Hono, type Context } from "hono";
-import { bodyLimit } from "hono/body-limit";
 
 import { config } from "./config.js";
 import { createHealthChecks } from "./health.js";
@@ -27,16 +27,20 @@ import {
   type RegistryProvider
 } from "./registry.js";
 import {
+  capPermission,
   effectivePermission,
   type PermissionLevel
 } from "./permissions.js";
 import { getInternalToken } from "./credentials.js";
 import {
   connectorKeyFromHeaders,
+  createFaultLog,
+  firstLink,
   presentedConnectorKey,
   readConnectorFile,
-  resolveConnectorKey,
-  type ConnectorRecord
+  readLinksFile,
+  resolveLink,
+  type LinkedRecord
 } from "./connectors.js";
 import {
   PAGE_HEADERS,
@@ -51,6 +55,7 @@ import type { InstanceName } from "./instances.js";
 import { pageSetup } from "./setup-page.js";
 import {
   MemoryWhatsNewStore,
+  createSettling,
   type WhatsNewStore
 } from "./whats-new.js";
 
@@ -86,6 +91,104 @@ export function originHostForLog(origin: string): string {
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const MAX_REQUESTS_PER_MINUTE = 120;
 const MAX_CONCURRENT_PER_USER = 4;
+// The longest JSON-RPC batch the MCP SDK takes (it answers 400 to a
+// longer one and runs nothing of it). The SDK does not export its
+// number; tests/request-limits.test.ts fails when the two differ.
+const MAX_BATCH_MESSAGES = 100;
+
+// The whole body of a POST as text, or null when it is larger than
+// the limit. Called only for a caller whose key or sign-in was
+// accepted: until then the Gateway reads nothing of a body, so nobody
+// without a credential can make it hold one.
+//
+// Decoded piece by piece, as the MCP SDK decodes a body: no second
+// copy of the bytes is made.
+async function readText(
+  request: Request
+): Promise<string | null> {
+  // A declared length over the limit is refused without reading. A
+  // length beside a transfer encoding does not count.
+  if (
+    !request.headers.has("transfer-encoding") &&
+    Number(request.headers.get("content-length")) > MAX_REQUEST_BYTES
+  ) {
+    return null;
+  }
+
+  if (!request.body) return "";
+
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let size = 0;
+
+  for (;;) {
+    const { done, value } = await reader.read();
+
+    if (done) break;
+
+    size += value.byteLength;
+
+    if (size > MAX_REQUEST_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+
+    text += decoder.decode(value, { stream: true });
+  }
+
+  return text + decoder.decode();
+}
+
+// The body of a POST, read and parsed once: the MCP handler is given
+// the parsed value. "tooLarge": over the limit. parsed undefined: not
+// JSON. The text is not kept after this returns.
+async function readMessage(
+  request: Request
+): Promise<{ tooLarge: boolean; parsed?: unknown }> {
+  const text = await readText(request);
+
+  if (text === null) return { tooLarge: true };
+
+  try {
+    return { tooLarge: false, parsed: JSON.parse(text) };
+  } catch {
+    console.warn(JSON.stringify({
+      event: "request_body_not_json",
+      ...requestLogFields()
+    }));
+
+    return { tooLarge: false };
+  }
+}
+
+// What a body counts for in the limit per minute: one for each
+// JSON-RPC message in it that asks for work, and at least one. A
+// message asks for work when it is a request (it has a method and an
+// id: each one is answered, and a tools/list or tools/call opens a
+// session with the bridge) or names tools/call, with or without an id.
+// Other notifications and responses cost nothing of their own.
+// A batch longer than the SDK takes runs nothing: it counts one.
+function requestCost(parsed: unknown): number {
+  if (Array.isArray(parsed) && parsed.length > MAX_BATCH_MESSAGES) {
+    return 1;
+  }
+
+  const asking = (Array.isArray(parsed) ? parsed : [parsed])
+    .filter(message => {
+      if (message === null || typeof message !== "object") return false;
+
+      const { method, id } = message as {
+        method?: unknown;
+        id?: unknown;
+      };
+
+      return typeof method === "string" &&
+        (id !== undefined || method === "tools/call");
+    });
+
+  return Math.max(1, asking.length);
+}
 
 export interface GatewayDependencies {
   registry: RegistryProvider;
@@ -98,8 +201,13 @@ export interface GatewayDependencies {
   upstreamFetch?: typeof fetch;
   // Tests only: the content of a connector file, or null.
   connectorFile?: (instance: InstanceName) => string | null;
+  // Tests only: the content of a links file, or null.
+  linksFile?: (instance: InstanceName) => string | null;
   // Tests only: the clock of the pairing links.
   now?: () => number;
+  // Tests only: a clock that only goes forward, in milliseconds, for
+  // the settling of whats_new. With none, the one of the process.
+  elapsed?: () => number;
   // Tests only: replaces the setting WHATTHEBRIDGE_OAUTH.
   oauthEnabled?: boolean;
   // Tests only: replaces the setting WHATTHEBRIDGE_PAIRING_HELPER.
@@ -114,9 +222,9 @@ interface Identity {
   subject: string;
   issuedAt: number;
   // OAuth scopes, or null for a connector link (the registry's
-  // permission level applies alone).
+  // permission level applies, lowered by the level of a named link).
   scopes: string[] | null;
-  connector: ConnectorRecord | null;
+  connector: LinkedRecord | null;
 }
 
 export function createApp(
@@ -138,6 +246,12 @@ export function createApp(
   const connectorFile =
     deps.connectorFile ?? readConnectorFile;
 
+  const linksFile =
+    deps.linksFile ?? readLinksFile;
+
+  // One line for each fault of a key file, not one for each request.
+  const fileFaults = createFaultLog();
+
   const oauthEnabled =
     deps.oauthEnabled ?? config.oauthEnabled;
 
@@ -148,6 +262,11 @@ export function createApp(
     deps.whatsNewStore ?? new MemoryWhatsNewStore();
 
   const now = deps.now ?? Date.now;
+
+  // Made with the application: from the start each instance settles.
+  const settlingOf = createSettling(
+    deps.elapsed ?? (() => performance.now())
+  );
 
   const pairing = createPairing({
     origin: config.connectorOrigin,
@@ -164,7 +283,9 @@ export function createApp(
   const activeRequests =
     new Map<string, number>();
 
-  function allowRequest(subject: string): boolean {
+  // Takes "cost" from what the subject has left in this minute. When
+  // that is not enough, nothing is taken and the answer is false.
+  function allowRequest(subject: string, cost: number): boolean {
     const now = Date.now();
 
     for (const [key, entry] of rateLimits) {
@@ -175,21 +296,35 @@ export function createApp(
 
     const current = rateLimits.get(subject);
 
-    if (!current) {
-      rateLimits.set(subject, {
-        start: now,
-        count: 1
-      });
-
-      return true;
-    }
-
-    if (current.count >= MAX_REQUESTS_PER_MINUTE) {
+    if ((current?.count ?? 0) + cost > MAX_REQUESTS_PER_MINUTE) {
       return false;
     }
 
-    current.count++;
+    if (!current) {
+      rateLimits.set(subject, {
+        start: now,
+        count: cost
+      });
+    } else {
+      current.count += cost;
+    }
+
     return true;
+  }
+
+  function throttled(c: Context) {
+    c.header("Retry-After", "60");
+
+    console.warn(JSON.stringify({
+      event: "request_throttled",
+      ...requestLogFields(),
+      reason: "rate_limit_exceeded"
+    }));
+
+    return c.json(
+      { error: "rate_limit_exceeded" },
+      429
+    );
   }
 
   app.use("*", async (c, next) => {
@@ -270,7 +405,7 @@ export function createApp(
   });
 
   // With OAuth switched off there is no sign-in to describe and none
-  // to ask for: the metadata addresses and /mcp (with its body limit)
+  // to ask for: the metadata addresses and /mcp
   // are not registered, so they answer as any unknown path. A
   // challenge that names an issuer nobody runs would send an AI
   // client to a dead address.
@@ -286,22 +421,6 @@ export function createApp(
     );
   }
 
-  if (oauthEnabled) app.use("/mcp", bodyLimit({
-    maxSize: MAX_REQUEST_BYTES,
-    onError: c => c.json(
-      { error: "request_too_large" },
-      413
-    )
-  }));
-
-  app.use("/c/*", bodyLimit({
-    maxSize: MAX_REQUEST_BYTES,
-    onError: c => c.json(
-      { error: "request_too_large" },
-      413
-    )
-  }));
-
   // A connector key is the only credential of its request. A missing
   // or unknown key gets the same answer as an unknown path, and no
   // OAuth challenge: there is nothing to sign in to.
@@ -311,7 +430,7 @@ export function createApp(
   ) {
     const record = key === null
       ? null
-      : resolveConnectorKey(key, connectorFile);
+      : resolveLink(key, connectorFile, linksFile, fileFaults);
 
     if (!record) {
       console.warn(JSON.stringify({
@@ -354,7 +473,8 @@ export function createApp(
     // The address of the page is made by the tool: the key as it
     // is, in no other written form.
     const param = c.req.param("key") ?? "";
-    const record = resolveConnectorKey(param, connectorFile);
+    const record =
+      resolveLink(param, connectorFile, linksFile, fileFaults);
     const key = record ? param : null;
 
     let account: ReturnType<RegistryProvider["resolve"]> = null;
@@ -396,6 +516,10 @@ export function createApp(
 
     setRequestInstance(account.instance);
 
+    if (record.level !== null) {
+      setRequestLink(record.link);
+    }
+
     // The owner's WhatsApp is linked. For a friend, ask the bridge
     // (bounded by the probe time-out of pairing.state): a room made
     // on the entry page is linked before its key exists. Only
@@ -410,22 +534,77 @@ export function createApp(
         headerUrl: `${config.connectorOrigin}/c/mcp`,
         key,
         owner,
-        linked
+        // A named link cannot start a pairing: its page says who can.
+        linked,
+        ...(record.level === null
+          ? {}
+          : {
+              named: {
+                name: record.link,
+                level: record.level,
+                // The type has no other value: both are levels.
+                now: capPermission(
+                  account.permissionLevel, record.level
+                ) ?? "core"
+              }
+            })
       }),
       200,
       PAGE_HEADERS
     );
   });
 
+  // Whether the key that asked for a QR page still opens the account:
+  // it is the instance's connector key now, and the registry gives its
+  // account this instance. Only a first link makes such a page.
+  function keyStillOpens(
+    instance: InstanceName,
+    keySha256: string
+  ): boolean {
+    const record = firstLink(instance, connectorFile, fileFaults);
+
+    return record !== null &&
+      record.keySha256 === keySha256 &&
+      deps.registry.resolve(record.subject, record.issuedAt)
+        ?.instance === instance;
+  }
+
   // The QR page of a pairing link (see pairing.ts).
   app.get("/qr/:token", async c => {
-    const instance = pairing.lookup(c.req.param("token"));
+    const found = pairing.lookup(c.req.param("token"));
 
-    if (!instance) {
+    if (!found) {
       return c.body(pageInvalid(), 404, PAGE_HEADERS);
     }
 
+    const { instance } = found;
+
     setRequestInstance(instance);
+
+    try {
+      // Asked at every load: a key that is replaced or closed closes
+      // the page with it.
+      if (!keyStillOpens(instance, found.keySha256)) {
+        console.warn(JSON.stringify({
+          event: "authorization_denied",
+          ...requestLogFields(),
+          reason: "pairing_link_closed"
+        }));
+
+        return c.body(pageInvalid(), 404, PAGE_HEADERS);
+      }
+    } catch (error) {
+      if (!(error instanceof RegistryUnavailableError)) {
+        throw error;
+      }
+
+      console.warn(JSON.stringify({
+        event: "account_registry_unavailable",
+        ...requestLogFields()
+      }));
+
+      return c.json({ error: "registry_unavailable" }, 503);
+    }
 
     const state = await pairing.state(instance);
 
@@ -495,6 +674,18 @@ export function createApp(
     });
   });
 
+  // The connect tool of a first link.
+  function connectorHooks(instance: InstanceName, keySha256: string) {
+    return {
+      state: () => pairing.state(instance),
+      createLink: () => pairing.createLink(instance, keySha256),
+      requestCodes: () => {
+        pairing.requestCodes(instance);
+      },
+      helper: pairingHelper
+    };
+  }
+
   async function serve(c: Context, user: Identity) {
     const started = Date.now();
 
@@ -551,9 +742,24 @@ export function createApp(
     // subject. No request input (header, query, body) is used.
     setRequestInstance(account.instance);
 
+    // Set for a named link only, so the log of a first link keeps
+    // its shape.
+    const named = user.connector !== null && user.connector.level !== null
+      ? user.connector
+      : null;
+
+    if (named) {
+      setRequestLink(named.link);
+    }
+
+    // The one value every check reads. A link can only lower what
+    // the registry allows the account.
     const permission: PermissionLevel | null =
       user.scopes === null
-        ? account.permissionLevel
+        ? capPermission(
+            account.permissionLevel,
+            user.connector?.level ?? "full"
+          )
         : effectivePermission(
             account.permissionLevel,
             user.scopes
@@ -574,19 +780,10 @@ export function createApp(
 
     setRequestPermission(permission);
 
-    if (!allowRequest(user.subject)) {
-      c.header("Retry-After", "60");
-
-      console.warn(JSON.stringify({
-        event: "request_throttled",
-        ...requestLogFields(),
-        reason: "rate_limit_exceeded"
-      }));
-
-      return c.json(
-        { error: "rate_limit_exceeded" },
-        429
-      );
+    // One for the request itself, before its body is read. What a
+    // batch holds beyond that is taken below.
+    if (!allowRequest(user.subject, 1)) {
+      return throttled(c);
     }
 
     const running =
@@ -654,8 +851,59 @@ export function createApp(
 
       const instance = account.instance;
 
+      // The places of whats_new belong to this person on this
+      // instance: both from the registry entry of the verified
+      // subject. When an instance is given to another person, the
+      // places of the one before are not theirs. The subject itself
+      // is not written to the state file, only a hash. A named link
+      // has a scope of its own inside that: "_" is in no instance
+      // name, hash or link name.
+      const accountScope = `${instance}-${createHash("sha256")
+        .update(user.subject)
+        .digest("hex")
+        .slice(0, 12)}`;
+
+      // The MCP handler reads a body only of a POST.
+      let request = c.req.raw;
+      let parsedBody: unknown;
+
+      if (c.req.method === "POST") {
+        const message = await readMessage(c.req.raw);
+
+        if (message.tooLarge) {
+          console.warn(JSON.stringify({
+            event: "request_refused",
+            ...requestLogFields(),
+            reason: "request_too_large"
+          }));
+
+          return c.json({ error: "request_too_large" }, 413);
+        }
+
+        parsedBody = message.parsed;
+
+        // Before anything in the body runs: a batch that would pass
+        // the limit is refused as a whole.
+        const more = requestCost(parsedBody) - 1;
+
+        if (more > 0 && !allowRequest(user.subject, more)) {
+          return throttled(c);
+        }
+
+        // The body has been read: the handler gets the request
+        // without it, and the parsed value beside it. For a body that
+        // is not JSON it gets an empty one, which the SDK answers
+        // with its parse error. (The bytes are not passed on: the SDK
+        // could read them otherwise than they were counted here.)
+        request = new Request(c.req.raw.url, {
+          method: "POST",
+          headers: c.req.raw.headers,
+          signal: c.req.raw.signal
+        });
+      }
+
       const response = await mcp.fetch(
-        c.req.raw,
+        request,
         {
           upstream: account.upstream,
           token,
@@ -663,17 +911,15 @@ export function createApp(
           ...(deps.upstreamFetch
             ? { fetcher: deps.upstreamFetch }
             : {}),
-          // The places of whats_new belong to this person on this
-          // instance: both from the registry entry of the verified
-          // subject. When an instance is given to another person,
-          // the places of the one before are not theirs. The subject
-          // itself is not written to the state file, only a hash.
           whatsNew: {
+            settling: settlingOf(instance),
             store: whatsNewStore,
-            scope: `${instance}-${createHash("sha256")
-              .update(user.subject)
-              .digest("hex")
-              .slice(0, 12)}`,
+            scope: named
+              ? `${accountScope}_${named.link}`
+              : accountScope,
+            ...(named
+              ? { link: { name: named.link, firstScope: accountScope } }
+              : {}),
             now,
             // The caller hung up before the answer was ready.
             cancelled: () => c.req.raw.signal.aborted
@@ -681,25 +927,40 @@ export function createApp(
           // Pairing through the AI is for a friend's bridge. The
           // owner's bridge is never re-paired or restarted by a
           // tool, so the owner key gets no connect tool.
+          // A named link is one assistant's: it is told the state and
+          // cannot start a pairing.
           ...(user.connector && instance !== "personal"
             ? {
-                connect: {
-                  state: () => pairing.state(instance),
-                  createLink: () => pairing.createLink(instance),
-                  requestCodes: () => {
-                    pairing.requestCodes(instance);
-                  },
-                  helper: pairingHelper
-                }
+                connect: named
+                  ? {
+                      statusOnly: true as const,
+                      state: () => pairing.state(instance)
+                    }
+                  : connectorHooks(instance, user.connector.keySha256)
               }
             : {})
-        }
+        },
+        parsedBody
       );
 
 
 
       if (!response.body) {
         return response;
+      }
+
+      // Hono answers HEAD by running this route and dropping the
+      // body: a stream handed out here would be neither read nor
+      // cancelled, and its slot never given back. So the stream is
+      // cancelled now, and the slot is released on the way out.
+      if (c.req.method === "HEAD") {
+        await response.body.cancel();
+
+        return new Response(null, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers
+        });
       }
 
       const reader = response.body.getReader();
@@ -741,10 +1002,13 @@ export function createApp(
 
       return wrapped;
 
-    } catch {
+    } catch (error) {
       console.warn(JSON.stringify({
         event: "mcp_request_failed",
         ...requestLogFields(),
+        // The kind of the error only: a message can hold what the
+        // caller sent.
+        error: error instanceof Error ? error.name : "unknown",
         durationMs: Date.now() - started
       }));
 

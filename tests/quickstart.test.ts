@@ -5,10 +5,12 @@
 // against a Gateway that is given those files.
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -25,12 +27,16 @@ import { createApp } from "../src/app.js";
 import {
   CONNECTOR_KEY_PATTERN,
   parseConnectorFile,
-  resolveConnectorKey
+  resolveConnectorKey,
+  resolveLink
 } from "../src/connectors.js";
+import { parseLinksFile } from "../src/links.js";
+import { createBridgeNetwork } from "./support/mock-bridge.js";
 import { parseInternalToken } from "../src/credentials.js";
 import type { InstanceName } from "../src/instances.js";
 import { FileAccountRegistry } from "../src/registry.js";
 import { loadConfig } from "../src/settings.js";
+import { WORDS } from "./support/reader-words.js";
 
 const SCRIPT = join(import.meta.dirname, "..", "quickstart", "setup.sh");
 const COMPOSE = join(import.meta.dirname, "..", "quickstart", "compose.yaml");
@@ -97,13 +103,13 @@ const ROOT = process.getuid?.() === 0;
 const USER_ID = ROOT ? "1000" : String(process.getuid?.());
 const GROUP_ID = ROOT ? "1000" : String(process.getgid?.());
 const AS_USER: Record<string, string> = ROOT ? { id: "echo 1000" } : {};
-const NOT_ROOT = ROOT ? toolbox([], AS_USER) : null;
-const USUAL_PATH = NOT_ROOT === null ? PATH : `${NOT_ROOT}:${PATH}`;
+// A docker that answers and has no container. The set-up asks Docker
+// questions; a test must not put them to the Docker of this machine.
+const USUAL = toolbox([], { ...AS_USER, docker: "exit 0" });
+const USUAL_PATH = `${USUAL}:${PATH}`;
 
 test.after(() => {
-  if (NOT_ROOT !== null) {
-    rmSync(NOT_ROOT, { recursive: true, force: true });
-  }
+  rmSync(USUAL, { recursive: true, force: true });
 });
 
 // A copy of the script and of its Compose file in a directory of its
@@ -219,7 +225,7 @@ test("init writes what the Gateway reads, and prints the key once", () => {
     assert.ok(new Set(token).size >= 8);
 
     // The registry: one account, the subject of the connector file,
-    // full access, and it resolves to the first slot.
+    // reading only, and it resolves to the first slot.
     const registry = new FileAccountRegistry(
       join(home.directory, "data/config/accounts.json")
     );
@@ -229,7 +235,7 @@ test("init writes what the Gateway reads, and prints the key once", () => {
     const account = registry.resolve(record.subject, record.issuedAt);
 
     assert.equal(account?.instance, "friend-a");
-    assert.equal(account?.permissionLevel, "full");
+    assert.equal(account?.permissionLevel, "core");
 
     // The settings for Compose.
     const env = settings(home.read(".env"));
@@ -358,6 +364,41 @@ test("Each installation gets its own key, subject and token", () => {
     } finally {
       home.remove();
     }
+  }
+});
+
+test("With no level, init allows reading only and says how to allow more", () => {
+  const home = installation();
+
+  try {
+    const result = home.run("init", "https://wa.example.org");
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /level core: read only, nothing is sent or changed/);
+    assert.ok(result.stdout.includes("./setup.sh level extended"));
+    assert.ok(result.stdout.includes("./setup.sh level full"));
+  } finally {
+    home.remove();
+  }
+});
+
+test("An installation that is set up keeps its level", () => {
+  const home = installation();
+
+  try {
+    const origin = "https://wa.example.org";
+
+    assert.equal(home.run("init", origin, "full").status, 0);
+
+    const registry = home.read("data/config/accounts.json");
+
+    assert.match(registry, /"permissionLevel":"full"/);
+    assert.equal(home.run("new-key").status, 0);
+    assert.equal(home.run("address", "https://other.example.org").status, 0);
+    assert.equal(home.run("init", origin).status, 1);
+    assert.equal(home.read("data/config/accounts.json"), registry);
+  } finally {
+    home.remove();
   }
 });
 
@@ -808,7 +849,7 @@ test("level changes the level and nothing else", () => {
       .filter(path => path !== "data/config/accounts.json");
     const before = others.map(path => home.read(path));
 
-    assert.equal(level(), "full");
+    assert.equal(level(), "core");
 
     for (const wanted of ["core", "extended", "full", "core"]) {
       const result = home.run("level", wanted);
@@ -1060,6 +1101,7 @@ test("pair asks first whether WhatsApp is linked, and then makes the bridge anew
   const docker = (linked: boolean, record: string) => [
     `printf '%s|' "$PWD" "$@" | tr '\\n' ' ' >> '${record}'`,
     `printf '\\n' >> '${record}'`,
+    `case "$*" in *"--status running"*) echo 0f0f ;; esac`,
     `[ "$2" = exec ] || exit 0`,
     `exit ${linked ? 0 : 1}`
   ].join("\n");
@@ -1092,7 +1134,16 @@ test("pair asks first whether WhatsApp is linked, and then makes the bridge anew
         );
       }
 
-      const words = calls.map(call => call.slice(1));
+      // Before the question: that Compose is there, that the project is
+      // not another directory's, and that the Gateway runs.
+      const asked = calls.map(call => call.slice(1));
+
+      assert.deepEqual(
+        asked.slice(0, 3).map(call => call.slice(0, 2).join(" ")),
+        ["compose version", "ps -a", "compose ps"]
+      );
+
+      const words = asked.slice(3);
 
       assert.deepEqual(words[0]!.slice(0, 5), [
         "compose", "exec", "-T", "gateway", "node"
@@ -1132,6 +1183,222 @@ test("pair without docker says so", () => {
   } finally {
     home.remove();
     rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test("init listens on the port of a local address, so that the link works", () => {
+  for (const [origin, listen] of [
+    ["http://localhost:18090", "127.0.0.1:18090"],
+    ["http://127.0.0.1:19000", "127.0.0.1:19000"],
+    // Another machine or a name in front: that port is not ours.
+    ["http://192.168.1.10:9000", "127.0.0.1:18080"],
+    ["https://wa.example.org:8443", "127.0.0.1:18080"],
+    ["http://localhost", "127.0.0.1:18080"]
+  ]) {
+    const home = installation();
+
+    try {
+      const result = home.run("init", origin!);
+
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(settings(home.read(".env")).GATEWAY_LISTEN, listen, origin);
+    } finally {
+      home.remove();
+    }
+  }
+});
+
+test("address moves the listening port to that of a new local address", () => {
+  const home = installation();
+  const listen = () => settings(home.read(".env")).GATEWAY_LISTEN;
+
+  try {
+    done(home, "init", "http://localhost:18080");
+
+    // The way out when the port is taken: one command.
+    assert.match(
+      done(home, "address", "http://localhost:18090"),
+      /listens on 127\.0\.0\.1:18090/
+    );
+    assert.equal(listen(), "127.0.0.1:18090");
+
+    // A public name in front: the Gateway stays where it is.
+    done(home, "address", "https://wa.example.org");
+    assert.equal(listen(), "127.0.0.1:18090");
+
+    // Opened to the network by hand: not changed, and said.
+    writeFileSync(
+      join(home.directory, ".env"),
+      home.read(".env").replace(/^GATEWAY_LISTEN=.*$/m,
+        "GATEWAY_LISTEN=0.0.0.0:18080")
+    );
+    assert.match(
+      done(home, "address", "http://localhost:19000"),
+      /GATEWAY_LISTEN[\s\S]*19000/
+    );
+    assert.equal(listen(), "0.0.0.0:18080");
+  } finally {
+    home.remove();
+  }
+});
+
+// A docker for the questions about the machine. Whatever it is not
+// told to fail at, it answers; "containers" are the directories from
+// which the containers of the project were made.
+function machine(
+  given: {
+    compose?: number;
+    daemon?: number;
+    listing?: number;
+    containers?: string[];
+    running?: boolean;
+  },
+  record: string
+): string {
+  return toolbox([...TOOLS, HASHER], {
+    ...AS_USER,
+    sleep: "exit 0",
+    docker: [
+      `printf '%s ' "$@" >> '${record}'`,
+      `printf '\\n' >> '${record}'`,
+      `case "$1 $2" in`,
+      `    "compose version") exit ${given.compose ?? 0} ;;`,
+      `    info*) exit ${given.daemon ?? 0} ;;`,
+      `    "ps -a")`,
+      ...(given.containers ?? []).map(at => `        echo '${at}'`),
+      `        exit ${given.listing ?? 0} ;;`,
+      `    "compose ps") ${given.running === false ? ":" : "echo 0f0f"} ;;`,
+      `esac`,
+      `exit 0`
+    ].join("\n")
+  });
+}
+
+test("init says when Docker cannot be used, and sets up all the same", () => {
+  const cases: [Parameters<typeof machine>[0] | null, RegExp][] = [
+    [null, /'docker' was not found/],
+    [{ compose: 1 }, /Compose/],
+    [{ daemon: 1 }, /does not answer/]
+  ];
+
+  for (const [given, said] of cases) {
+    const home = installation();
+    const bin = given === null
+      ? toolbox([...TOOLS, HASHER], AS_USER)
+      : machine(given, join(home.directory, "docker.calls"));
+
+    try {
+      const result = home.runWith(bin, "init", "https://wa.example.org");
+
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stderr, /warning/);
+      assert.match(result.stderr, said);
+      keyOf(result.stdout, "https://wa.example.org");
+      assert.ok(existsSync(join(home.directory, ".env")));
+    } finally {
+      home.remove();
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }
+});
+
+test("A second directory cannot take over the containers of an installation", () => {
+  const elsewhere = mkdtempSync(join(tmpdir(), "whatthebridge-quickstart-other-"));
+
+  try {
+    // Containers of the project from another directory, also from one
+    // that is gone: nothing is written, and no key is printed.
+    for (const at of [elsewhere, join(elsewhere, "gone")]) {
+      const home = installation();
+      const bin = machine(
+        { containers: [at] }, join(home.directory, "docker.calls")
+      );
+
+      try {
+        const result = home.runWith(bin, "init", "https://wa.example.org");
+
+        assert.equal(result.status, 1);
+        assert.ok(result.stderr.includes(at), result.stderr);
+        assert.match(result.stderr, /docker compose down/);
+        assert.ok(!result.stdout.includes("/c/"));
+        assert.ok(!existsSync(join(home.directory, ".env")));
+        assert.ok(!existsSync(join(home.directory, "data")));
+      } finally {
+        home.remove();
+        rmSync(bin, { recursive: true, force: true });
+      }
+    }
+
+    // Its own containers are no hindrance: asked by the name in the
+    // Compose file, or the one the environment or .env gives.
+    const home = installation();
+    const record = join(home.directory, "docker.calls");
+    const own = machine({ containers: [home.directory] }, record);
+    const other = machine({ containers: [elsewhere] }, record);
+
+    try {
+      assert.equal(
+        home.runWith(own, "init", "https://wa.example.org").status, 0
+      );
+      assert.match(
+        readFileSync(record, "utf8"),
+        /label=com\.docker\.compose\.project=whatthebridge-quickstart /
+      );
+
+      // pair makes the bridge anew, and forget stops the Gateway: not
+      // those of another directory.
+      writeFileSync(record, "");
+      writeFileSync(
+        join(home.directory, ".env"),
+        home.read(".env") + "COMPOSE_PROJECT_NAME=mine\n"
+      );
+
+      for (const args of [["pair"], ["readers", "forget", "claude"]]) {
+        const result = home.runWith(other, ...args);
+
+        assert.equal(result.status, 1, args.join(" "));
+        assert.ok(result.stderr.includes(elsewhere), result.stderr);
+      }
+
+      const calls = readFileSync(record, "utf8");
+
+      assert.match(calls, /compose\.project=mine /);
+      assert.doesNotMatch(calls, / up | stop | run /);
+      assert.ok(!existsSync(join(home.directory, ".setup.lock")));
+    } finally {
+      home.remove();
+      rmSync(own, { recursive: true, force: true });
+      rmSync(other, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(elsewhere, { recursive: true, force: true });
+  }
+});
+
+test("pair says what is missing, and leaves the bridge as it is", () => {
+  const cases: [Parameters<typeof machine>[0], RegExp][] = [
+    [{ compose: 1 }, /Compose v2/],
+    [{ listing: 1 }, /could not ask Docker/],
+    [{ running: false }, /Gateway is not running[\s\S]*docker compose up -d/]
+  ];
+
+  for (const [given, said] of cases) {
+    const home = installation();
+    const record = join(home.directory, "docker.calls");
+    const bin = machine(given, record);
+
+    try {
+      done(home, "init", "https://wa.example.org");
+
+      const result = home.runWith(bin, "pair");
+
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, said);
+      assert.doesNotMatch(readFileSync(record, "utf8"), / up | exec /);
+    } finally {
+      home.remove();
+      rmSync(bin, { recursive: true, force: true });
+    }
   }
 });
 
@@ -1238,6 +1505,22 @@ test("The Compose file uses what the script writes and the Gateway knows", () =>
   }
 });
 
+test("The bridge is built from the reviewed commit and gets time to stop", () => {
+  const compose = readFileSync(COMPOSE, "utf8");
+
+  // The commit whose source was read (tool names, settings, database).
+  // A change here is a change of the bridge: read it again first.
+  assert.match(
+    compose,
+    /whatsapp-mcp\.git#76c55b163a9edc5903a48a90c9ea5f96068ee95b$/m
+  );
+  assert.match(compose, /^ {4}image: local\/whatsapp-mcp:quickstart-76c55b1$/m);
+
+  // At a stop this bridge waits for the messages that it still writes,
+  // which can take 30 seconds. Docker's usual 10 would kill it.
+  assert.match(compose, /^ {4}stop_grace_period: 60s$/m);
+});
+
 test("Git leaves the installation out", () => {
   const git = readFileSync(IGNORE, "utf8").split("\n");
 
@@ -1258,5 +1541,1515 @@ test("A build leaves the installation out", {
 
   for (const line of ["**/.env*", "**/data", "**/.setup.*"]) {
     assert.ok(docker.includes(line), `.dockerignore: ${line}`);
+  }
+});
+
+// ---------------------------------------------- a link for each assistant
+
+const LINKS = "data/secrets/friend-a.links";
+const CONNECTOR = "data/secrets/friend-a.connector";
+const ORIGIN = "https://wa.example.org";
+
+type Home = ReturnType<typeof installation>;
+
+// A set-up installation and the key of its first link.
+function setUp(level = "core"): { home: Home; first: string } {
+  const home = installation();
+  const result = home.run("init", ORIGIN, level);
+
+  assert.equal(result.status, 0, result.stderr);
+
+  return { home, first: keyOf(result.stdout, ORIGIN) };
+}
+
+// Runs a command that must succeed; its output.
+function done(home: Home, ...args: string[]): string {
+  const result = home.run(...args);
+
+  assert.equal(result.status, 0, `${args.join(" ")}: ${result.stderr}`);
+  assert.equal(result.stderr, "", args.join(" "));
+
+  return result.stdout;
+}
+
+function lookUp(home: Home, key: string) {
+  const file = (path: string) =>
+    existsSync(join(home.directory, path)) ? home.read(path) : null;
+
+  return resolveLink(
+    key,
+    instance => file(`data/secrets/${instance}.connector`),
+    instance => file(`data/secrets/${instance}.links`)
+  );
+}
+
+function sha(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+// Everything in data/ and .env, to see that nothing was written.
+function snapshot(home: Home): Record<string, string> {
+  const files: Record<string, string> = {};
+  const walk = (path: string) => {
+    const full = join(home.directory, path);
+
+    if (statSync(full).isDirectory()) {
+      for (const name of readdirSync(full).sort()) walk(`${path}/${name}`);
+    } else {
+      files[path] = readFileSync(full, "latin1");
+    }
+  };
+
+  walk(".env");
+  walk("data");
+
+  return files;
+}
+
+function account(home: Home) {
+  return parseConnectorFile("friend-a", home.read(CONNECTOR)).subject;
+}
+
+test("link add writes what the Gateway reads, prints the key once and keeps no key", () => {
+  const { home, first } = setUp();
+
+  try {
+    const before = snapshot(home);
+    const out = done(home, "link", "add", "claude");
+    const key = keyOf(out, ORIGIN);
+
+    assert.match(key, CONNECTOR_KEY_PATTERN);
+    assert.notEqual(key, first);
+    assert.equal(out.split(`${ORIGIN}/c/${key}/mcp`).length, 2);
+    assert.ok(out.includes(`${ORIGIN}/c/${key}/setup`));
+    assert.ok(out.includes(
+      "The link 'claude' is made. Level core: read only, nothing is sent or changed."
+    ));
+    assert.ok(out.includes("./setup.sh link new-key claude"));
+    assert.ok(!out.includes("./setup.sh new-key"));
+    assert.ok(!out.includes("account's level"));
+
+    const [link, ...more] = parseLinksFile(home.read(LINKS));
+
+    assert.deepEqual(more, []);
+    assert.equal(link!.name, "claude");
+    assert.equal(link!.level, "core");
+    assert.equal(link!.keySha256, sha(key));
+    assert.equal(link!.subject, account(home));
+    assert.ok(Math.abs(link!.issuedAt - Date.now() / 1000) < 60);
+    assert.equal(lookUp(home, key)?.link, "claude");
+    assert.equal(lookUp(home, first)?.link, "default");
+
+    assert.equal(home.mode(LINKS), 0o600);
+
+    const after = snapshot(home);
+
+    assert.ok(Object.values(after).every(text => !text.includes(key)));
+
+    delete after[LINKS];
+    assert.deepEqual(after, before);
+
+    // A second link: the first one's line stays as it was.
+    const one = home.read(LINKS);
+    const second = keyOf(done(home, "link", "add", "muse", "full"), ORIGIN);
+
+    assert.ok(home.read(LINKS).startsWith(one));
+    assert.equal(parseLinksFile(home.read(LINKS)).length, 2);
+    assert.equal(lookUp(home, key)?.link, "claude");
+    assert.equal(lookUp(home, second)?.level, "full");
+    assert.deepEqual(
+      readdirSync(join(home.directory, "data/secrets")).sort(),
+      ["friend-a.connector", "friend-a.env", "friend-a.links"]
+    );
+  } finally {
+    home.remove();
+  }
+});
+
+test("The key of a named link opens a Gateway at the lower of the two levels", async () => {
+  for (const [accountLevel, linkLevel, sends] of [
+    ["full", "core", false],
+    ["core", "full", false],
+    ["full", "full", true]
+  ] as const) {
+    const { home } = setUp(accountLevel);
+    const what = `account ${accountLevel}, link ${linkLevel}`;
+
+    try {
+      const out = done(home, "link", "add", "claude", linkLevel);
+      const key = keyOf(out, ORIGIN);
+
+      assert.equal(
+        out.includes("The account's level is core, which is lower"),
+        accountLevel === "core",
+        what
+      );
+
+      const network = createBridgeNetwork();
+      const gateway = createApp({
+        registry: new FileAccountRegistry(
+          join(home.directory, "data/config/accounts.json")
+        ),
+        oauthEnabled: false,
+        connectorFile: instance =>
+          instance === "friend-a" ? home.read(CONNECTOR) : null,
+        linksFile: instance =>
+          instance === "friend-a" ? home.read(LINKS) : null,
+        internalToken: () => network.bridges["friend-a"].token,
+        upstreamFetch: network.fetch,
+        healthFetcher: network.healthFetch
+      });
+      const original = console.log;
+
+      console.log = () => {};
+
+      try {
+        const reply = await gateway.app.request(`/c/${key}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream"
+          },
+          body: JSON.stringify(
+            { jsonrpc: "2.0", id: 1, method: "tools/list" }
+          )
+        });
+        const text = await reply.text();
+
+        assert.equal(reply.status, 200, what);
+        assert.ok(text.includes("list_messages"), what);
+        assert.equal(text.includes("send_message"), sends, what);
+      } finally {
+        console.log = original;
+        await gateway.close();
+      }
+    } finally {
+      home.remove();
+    }
+  }
+});
+
+// A links file with what a person can add by hand.
+function handMade(home: Home): { keys: string[]; lines: string[] } {
+  const keys = ["a", "b", "c"].map(
+    name => keyOf(done(home, "link", "add", name), ORIGIN)
+  );
+  const [a, b, c] = home.read(LINKS).split("\n") as [string, string, string];
+  const lines = [
+    "# mine: \\n \\t * $(x) `y` and spaces   ",
+    a,
+    "",
+    "   ",
+    `${b}\r`,
+    "#  claude is not here\r",
+    `${c}\r`,
+    "",
+    ""
+  ];
+
+  writeFileSync(join(home.directory, LINKS), lines.map(l => `${l}\n`).join(""));
+
+  return { keys, lines };
+}
+
+const asFile = (lines: string[]) => lines.map(line => `${line}\n`).join("");
+
+const HEADER = /^name +level +can do now +key made$/m;
+
+test("link revoke, new-key and level change one line and leave the others byte for byte", () => {
+  const { home, first } = setUp("full");
+
+  try {
+    const { keys: [a, b, c], lines } = handMade(home);
+    const connector = home.read(CONNECTOR);
+    const lineOfB = lines[4]!;
+
+    // level: the hash, the date and the account of the line stay.
+    done(home, "link", "level", "b", "extended");
+
+    const changed = [...lines];
+
+    changed[4] = lineOfB.replace(" core ", " extended ").replace("\r", "");
+    assert.equal(home.read(LINKS), asFile(changed));
+    assert.equal(lookUp(home, b!)?.level, "extended");
+
+    const out = done(home, "link", "new-key", "b");
+    const fresh = keyOf(out, ORIGIN);
+    const [, , , , after] = home.read(LINKS).split("\n");
+
+    assert.equal(
+      home.read(LINKS),
+      asFile(changed.map((line, i) => i === 4 ? after! : line))
+    );
+    assert.match(
+      after!,
+      new RegExp(`^b extended ${sha(fresh)} [0-9]+ ${account(home)}$`)
+    );
+    assert.equal(lookUp(home, b!), null);
+    assert.equal(lookUp(home, fresh)?.link, "b");
+    assert.ok(out.includes("./setup.sh link new-key b"));
+
+    const revoked = done(home, "link", "revoke", "b");
+
+    assert.match(revoked, /no longer works/);
+    assert.match(revoked, /place in whats_new stays/);
+    assert.equal(
+      home.read(LINKS),
+      asFile(changed.filter((_, i) => i !== 4))
+    );
+    assert.equal(lookUp(home, fresh), null);
+    assert.equal(lookUp(home, a!)?.link, "a");
+    assert.equal(lookUp(home, c!)?.link, "c");
+    assert.equal(lookUp(home, first)?.link, "default");
+    assert.equal(home.read(CONNECTOR), connector);
+    assert.equal(home.mode(LINKS), 0o600);
+
+    // The last links can go too.
+    done(home, "link", "revoke", "a");
+    done(home, "link", "revoke", "c");
+    assert.deepEqual(parseLinksFile(home.read(LINKS)), []);
+  } finally {
+    home.remove();
+  }
+});
+
+test("A link command that is refused writes nothing and prints no key", () => {
+  const { home } = setUp();
+
+  try {
+    for (let i = 0; i < 7; i++) done(home, "link", "add", `agent-${i}`);
+
+    done(home, "link", "add", "x".repeat(24));
+
+    const before = snapshot(home);
+    const refused: [string[], RegExp | null][] = [
+      [["link", "add", "ninth"], /8 links already/],
+      [["link", "add", "agent-0"], /there is a link 'agent-0' already/],
+      [["link", "add", "default"], /reserved/],
+      [["link", "add", "core"], /reserved/],
+      [["link", "add", "extended"], /reserved/],
+      [["link", "add", "full"], /reserved/],
+      [["link", "add", "all"], /reserved/],
+      [["link", "add", "Claude"], /name of a link/],
+      [["link", "add", "a_b"], /name of a link/],
+      [["link", "add", "-a"], /name of a link/],
+      [["link", "add", "a b"], /name of a link/],
+      [["link", "add", "a*"], /name of a link/],
+      [["link", "add", ""], /name of a link/],
+      [["link", "add", "a\nb"], /name of a link/],
+      [["link", "add", "y".repeat(25)], /name of a link/],
+      [["link", "add", "ok", "admin"], /level must be/],
+      [["link", "revoke", "nobody"], /there is no link 'nobody'/],
+      [["link", "new-key", "nobody"], /there is no link 'nobody'/],
+      [["link", "level", "nobody", "core"], /there is no link 'nobody'/],
+      [["link", "level", "agent-0", "root"], /level must be/],
+      [["link", "new-key", "default"], /\.\/setup\.sh new-key/],
+      [["link", "level", "default", "core"], /\.\/setup\.sh level/],
+      [["link", "revoke", "agent"], /there is no link 'agent'/],
+      // Words that are no command: the usage.
+      [["link"], null],
+      [["link", "add"], null],
+      [["link", "add", "ok", "core", "more"], null],
+      [["link", "list", "more"], null],
+      [["link", "revoke"], null],
+      [["link", "revoke", "a", "b"], null],
+      [["link", "new-key"], null],
+      [["link", "level", "agent-0"], null],
+      [["link", "remove", "agent-0"], null]
+    ];
+
+    for (const [args, message] of refused) {
+      const result = home.run(...args);
+      const what = JSON.stringify(args);
+
+      assert.equal(result.status, message === null ? 2 : 1, what);
+
+      if (message !== null) assert.match(result.stderr, message, what);
+      else assert.match(result.stdout, /^usage: /, what);
+
+      assert.ok(!result.stdout.includes("/c/"), what);
+      assert.deepEqual(snapshot(home), before, what);
+    }
+  } finally {
+    home.remove();
+  }
+});
+
+test("Link commands before the set-up say what to do", () => {
+  for (const args of [
+    ["link", "add", "claude"], ["link", "list"], ["link", "revoke", "claude"],
+    ["link", "revoke", "default"], ["link", "new-key", "claude"],
+    ["link", "level", "claude", "core"]
+  ]) {
+    const home = installation();
+
+    try {
+      const result = home.run(...args);
+
+      assert.equal(result.status, 1, args.join(" "));
+      assert.match(result.stderr, /not set up yet/);
+      assert.deepEqual(home.entries(), UNTOUCHED);
+    } finally {
+      home.remove();
+    }
+  }
+});
+
+test("The script takes a links file exactly when the Gateway takes it", () => {
+  const { home } = setUp();
+
+  try {
+    const subject = account(home);
+    const good = (name: string, hash = sha(name)) =>
+      `${name} core ${hash} 1797638400 ${subject}`;
+    const many = (count: number) =>
+      Array.from({ length: count }, (_, i) => `${good(`n${i}`)}\n`).join("");
+    const filled = (bytes: number) => {
+      const start = `${good("claude")}\n`;
+
+      return `${start}#${"x".repeat(bytes - start.length - 2)}\n`;
+    };
+    const contents = [
+      "",
+      "\n",
+      "# only a comment\n",
+      good("claude"),
+      `${good("claude")}\n`,
+      `${good("claude")}\r\n${good("muse")}\r\n`,
+      `${good("claude")}\r`,
+      `\n  \n\t\n${good("claude")}\n\n\n`,
+      `${good("claude")} \n`,
+      ` ${good("claude")}\n`,
+      `${good("claude").replace(" ", "  ")}\n`,
+      `${good("claude").replaceAll(" ", "\t")}\n`,
+      `${good("claude")} more\n`,
+      "claude core\n",
+      " # not a comment\n",
+      `${good("Claude")}\n`,
+      `${good("cl_aude")}\n`,
+      `${good("a".repeat(25))}\n`,
+      `${good("default")}\n`,
+      `${good("all")}\n`,
+      `${good("claude").replace(" core ", " admin ")}\n`,
+      `${good("claude", "abc")}\n`,
+      `${good("claude", sha("x").toUpperCase())}\n`,
+      `${good("claude").replace("1797638400", "-1")}\n`,
+      `${good("claude").replace("1797638400", "1".repeat(16))}\n`,
+      `${good("claude").replace(subject, "not-a-uuid")}\n`,
+      `${good("claude")}\n${good("claude", sha("y"))}\n`,
+      `${good("claude")}\n${good("muse", sha("claude"))}\n`,
+      `${good("claude")}\nbad\n`,
+      many(8),
+      many(9),
+      filled(8192),
+      filled(8193),
+      `#${"é".repeat(4096)}\n`,
+      // Blank for some readers and not for others: refused by both.
+      `${good("claude")}\n\u00a0\n`,
+      `${good("claude")}\n\u3000\n`,
+      `${good("claude")}\n\ufeff\n`,
+      `${good("claude")}\n\u2028\n`,
+      `\ufeff# a comment\n`,
+      // NUL bytes, also in a comment: a damaged file.
+      `# a\u0000b\n${good("claude")}\n`,
+      `${good("claude")}\n\u0000\u0000\u0000`,
+      `${good("cla\u0000ude")}\n`,
+      // Carriage returns and other blanks.
+      "\r",
+      `${good("claude")}\n\r`,
+      "# x\r",
+      " \t\v\f\r\n",
+      `${good("claude")}\n  \r`
+    ];
+    let taken = 0;
+
+    for (const content of contents) {
+      writeFileSync(join(home.directory, LINKS), content);
+
+      let gateway = true;
+
+      try {
+        parseLinksFile(content);
+      } catch {
+        gateway = false;
+      }
+
+      const result = home.run("link", "list");
+      const what = JSON.stringify(content.slice(0, 200));
+
+      assert.equal(result.status === 0, gateway, `${what}: ${result.stderr}`);
+
+      if (!gateway) {
+        assert.match(result.stderr, /is not one the Gateway accepts/, what);
+        assert.ok(!/[a-f0-9]{64}/.test(result.stderr + result.stdout), what);
+
+        const add = home.run("link", "add", "new-one");
+
+        assert.equal(add.status, 1, what);
+        assert.equal(home.read(LINKS), content, what);
+      } else {
+        taken++;
+      }
+    }
+
+    // Both kinds were among them.
+    assert.ok(taken >= 8 && contents.length - taken >= 20);
+  } finally {
+    home.remove();
+  }
+});
+
+test("link add does not pass 8 KiB", () => {
+  const { home } = setUp();
+
+  try {
+    const content = `#${"x".repeat(8100)}\n`;
+
+    writeFileSync(join(home.directory, LINKS), content);
+
+    const result = home.run("link", "add", "claude");
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /larger than 8 KiB/);
+    assert.equal(home.read(LINKS), content);
+  } finally {
+    home.remove();
+  }
+});
+
+test("link list shows name, level, what it can do now and the date, and no hash", () => {
+  const { home, first } = setUp();
+
+  try {
+    const empty = done(home, "link", "list");
+
+    assert.match(empty, /^default +account +core +\d{4}-\d\d-\d\d$/m);
+
+    const key = keyOf(done(home, "link", "add", "claude", "full"), ORIGIN);
+
+    // A date in the past, to see that it is the date of the line.
+    writeFileSync(
+      join(home.directory, LINKS),
+      home.read(LINKS).replace(/ [0-9]{9,} /, " 86400 ")
+    );
+
+    const list = done(home, "link", "list");
+
+    assert.match(list, HEADER);
+    assert.match(list, /^claude +full +core +(1970-01-02)$/m);
+    assert.ok(!/[a-f0-9]{64}/.test(list));
+    assert.ok(!list.includes(key) && !list.includes(first));
+    assert.ok(!list.includes(account(home)));
+
+    done(home, "level", "extended");
+
+    assert.match(done(home, "link", "list"), /^claude +full +extended /m);
+    assert.match(done(home, "link", "list"), /^default +account +extended /m);
+  } finally {
+    home.remove();
+  }
+});
+
+test("link revoke default closes the first key and keeps the installation whole", async () => {
+  const { home, first } = setUp();
+
+  try {
+    const key = keyOf(done(home, "link", "add", "claude"), ORIGIN);
+    const links = home.read(LINKS);
+    const subject = account(home);
+    const out = done(home, "link", "revoke", "default");
+
+    assert.match(out, /first link is closed/);
+    assert.ok(!out.includes("/c/"));
+    assert.ok(!/[A-Za-z0-9_-]{43}/.test(out));
+    assert.equal(lookUp(home, first), null);
+    assert.equal(lookUp(home, key)?.link, "claude");
+    assert.equal(home.read(LINKS), links);
+    assert.equal(account(home), subject);
+    assert.equal(home.mode(CONNECTOR), 0o600);
+    assert.match(done(home, "link", "list"), /^default +account +nothing \(revoked\) /m);
+
+    const gateway = createApp({
+      registry: new FileAccountRegistry(
+        join(home.directory, "data/config/accounts.json")
+      ),
+      oauthEnabled: false,
+      connectorFile: instance =>
+        instance === "friend-a" ? home.read(CONNECTOR) : null,
+      internalToken: () => "a".repeat(64),
+      healthFetcher: async () => new Response("ok\n")
+    });
+
+    try {
+      const health = await (await gateway.app.request("/healthz")).json();
+
+      assert.deepEqual(health.usableInstances, ["friend-a"]);
+      assert.equal(health.instances[0].connector, "ok");
+    } finally {
+      await gateway.close();
+    }
+
+    // The other commands still work, and new-key opens it again.
+    done(home, "level", "core");
+
+    const fresh = keyOf(done(home, "new-key"), ORIGIN);
+
+    assert.equal(lookUp(home, fresh)?.link, "default");
+    assert.match(done(home, "link", "list"), /^default +account +core /m);
+  } finally {
+    home.remove();
+  }
+});
+
+test("new-key and level of the first link leave the named links alone", () => {
+  const { home } = setUp();
+
+  try {
+    done(home, "link", "add", "claude");
+
+    const links = home.read(LINKS);
+
+    done(home, "new-key");
+    done(home, "level", "full");
+    assert.equal(home.read(LINKS), links);
+  } finally {
+    home.remove();
+  }
+});
+
+test("A link command with a program that fails changes nothing", () => {
+  const { home } = setUp();
+
+  try {
+    done(home, "link", "add", "claude");
+
+    const before = snapshot(home);
+    const cases: Record<string, string>[] = [
+      { sha256sum: "exit 0", shasum: "exit 0" },
+      { sha256sum: "exit 1", shasum: "exit 1" },
+      { dd: "exit 0" },
+      { date: "exit 1" },
+      { cat: "exit 1" },
+      { sed: "exit 1" },
+      { grep: "exit 2" }
+    ];
+
+    for (const scripts of cases) {
+      const names = [...TOOLS, HASHER].filter(tool => !(tool in scripts));
+      const bin = toolbox(names, { ...AS_USER, ...scripts });
+
+      try {
+        for (const args of [
+          ["link", "add", "muse"],
+          ["link", "new-key", "claude"],
+          ["link", "revoke", "default"]
+        ]) {
+          const result = home.runWith(bin, ...args);
+          const what = `${Object.keys(scripts)}: ${args.join(" ")}`;
+          const after = snapshot(home);
+
+          // revoke default needs no grep.
+          if (result.status === 0 && args[1] === "revoke" &&
+              ("grep" in scripts)) {
+            writeFileSync(join(home.directory, CONNECTOR), before[CONNECTOR]!);
+            continue;
+          }
+
+          assert.notEqual(result.status, 0, what);
+          assert.ok(!result.stdout.includes("/c/"), what);
+          assert.deepEqual(after, before, what);
+        }
+      } finally {
+        rmSync(bin, { recursive: true, force: true });
+      }
+    }
+
+    // The control: with every program the script needs, no other one.
+    const whole = toolbox([...TOOLS, HASHER], AS_USER);
+
+    try {
+      for (const args of [
+        ["link", "add", "muse"], ["link", "list"],
+        ["link", "level", "muse", "full"], ["link", "new-key", "muse"],
+        ["link", "revoke", "muse"], ["link", "revoke", "default"]
+      ]) {
+        const result = home.runWith(whole, ...args);
+
+        assert.equal(result.status, 0, `${args.join(" ")}: ${result.stderr}`);
+      }
+    } finally {
+      rmSync(whole, { recursive: true, force: true });
+    }
+  } finally {
+    home.remove();
+  }
+});
+
+test("init names link add", () => {
+  const home = installation();
+
+  try {
+    assert.ok(
+      done(home, "init", ORIGIN).includes("./setup.sh link add <name>")
+    );
+  } finally {
+    home.remove();
+  }
+});
+
+// ---------------------------------------------- one writer at a time
+
+const LOCK = ".setup.lock";
+
+// Starts a command and holds it at the point where it makes the key,
+// after it has read the files it is going to write.
+function hold(home: Home, ...args: string[]) {
+  const dir = mkdtempSync(join(tmpdir(), "whatthebridge-quickstart-hold-"));
+  const waiting = join(dir, "waiting");
+  const go = join(dir, "go");
+  const bin = toolbox(
+    [...TOOLS.filter(tool => tool !== "dd"), HASHER],
+    {
+      ...AS_USER,
+      dd: `: > '${waiting}'\n` +
+        // Ends also when the test has gone: nothing is left running.
+        `while [ -d '${dir}' ] && [ ! -e '${go}' ]; do /bin/sleep 0.05; done\n` +
+        `exec '${where("dd")}' "$@"`
+    }
+  );
+  const child = spawn(
+    "/bin/sh", [join(home.directory, "setup.sh"), ...args],
+    { env: { PATH: bin }, stdio: "ignore" }
+  );
+  const done = new Promise<number | null>(
+    resolve => child.on("exit", code => resolve(code))
+  );
+
+  return {
+    child,
+    done,
+    async ready() {
+      const deadline = Date.now() + 10_000;
+
+      while (!existsSync(waiting)) {
+        assert.ok(Date.now() < deadline, "the command did not get there");
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    },
+    release: () => writeFileSync(go, ""),
+    remove() {
+      writeFileSync(go, "");
+      child.kill("SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(bin, { recursive: true, force: true });
+    }
+  };
+}
+
+test("A revoke beside a new-key does not come undone: the second command is refused", async () => {
+  const { home, first } = setUp();
+  const victim = keyOf(done(home, "link", "add", "victim"), ORIGIN);
+
+  done(home, "link", "add", "other");
+
+  const held = hold(home, "link", "new-key", "other");
+
+  try {
+    await held.ready();
+
+    const second = home.run("link", "revoke", "victim");
+    const before = snapshot(home);
+    const writing = [
+      ["new-key"], ["level", "full"], ["link", "add", "third"],
+      ["link", "revoke", "victim"], ["link", "revoke", "default"],
+      ["link", "new-key", "victim"], ["link", "level", "victim", "full"]
+    ];
+
+    for (const args of writing) {
+      const refused = home.run(...args);
+
+      assert.equal(refused.status, 1, args.join(" "));
+      assert.match(refused.stderr, /another \.\/setup\.sh is at work/);
+      assert.match(refused.stderr, /Nothing was changed/);
+      assert.ok(!refused.stdout.includes("/c/"));
+    }
+
+    assert.deepEqual(snapshot(home), before);
+    // Reading needs no lock.
+    done(home, "link", "list");
+
+    held.release();
+    assert.equal(await held.done, 0);
+
+    // What the second command said holds.
+    assert.ok(second.status !== 0 || lookUp(home, victim) === null);
+    assert.equal(second.status, 1);
+    assert.ok(!existsSync(join(home.directory, LOCK)));
+
+    done(home, "link", "revoke", "victim");
+    assert.equal(lookUp(home, victim), null);
+    assert.equal(lookUp(home, first)?.link, "default");
+    assert.deepEqual(home.entries(), SET_UP);
+  } finally {
+    held.remove();
+    home.remove();
+  }
+});
+
+test("Many revokes beside new-keys: a revoke that says it is done stays done", async () => {
+  const { home } = setUp();
+
+  try {
+    done(home, "link", "add", "other");
+
+    const run = (...args: string[]) => new Promise<number | null>(
+      resolve => spawn(
+        "/bin/sh", [join(home.directory, "setup.sh"), ...args],
+        { env: { PATH: USUAL_PATH }, stdio: "ignore" }
+      ).on("exit", code => resolve(code))
+    );
+
+    for (let round = 0; round < 8; round++) {
+      const key = keyOf(done(home, "link", "add", `v${round % 4}`), ORIGIN);
+      const [revoked] = await Promise.all([
+        run("link", "revoke", `v${round % 4}`),
+        run("link", "new-key", "other")
+      ]);
+
+      if (revoked !== 0) {
+        assert.equal(revoked, 1);
+        done(home, "link", "revoke", `v${round % 4}`);
+      }
+
+      assert.equal(lookUp(home, key), null, `round ${round}`);
+    }
+  } finally {
+    home.remove();
+  }
+});
+
+test("A second init beside a running one is refused and prints no key", async () => {
+  const home = installation();
+  const held = hold(home, "init", ORIGIN);
+
+  try {
+    await held.ready();
+
+    const second = home.run("init", ORIGIN);
+
+    held.release();
+    assert.equal(await held.done, 0);
+    assert.equal(second.status, 1);
+    assert.match(second.stderr, /another \.\/setup\.sh is at work/);
+    assert.ok(!second.stdout.includes("/c/"));
+    assert.deepEqual(home.entries(), SET_UP);
+  } finally {
+    held.remove();
+    home.remove();
+  }
+});
+
+test("A command stopped by a signal leaves no lock; a lock left by force names the way out", async () => {
+  const { home } = setUp();
+  // Every command held here, to be ended also when a check fails.
+  const holds: ReturnType<typeof hold>[] = [];
+  const held2 = (...args: string[]) => {
+    holds.push(hold(home, ...args));
+
+    return holds.at(-1)!;
+  };
+
+  try {
+    done(home, "link", "add", "claude");
+
+    for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
+      const held = held2("link", "new-key", "claude");
+
+      await held.ready();
+      held.child.kill(signal);
+      held.release();
+      assert.notEqual(await held.done, 0, signal);
+      assert.ok(!existsSync(join(home.directory, LOCK)), signal);
+    }
+
+    const held = held2("link", "new-key", "claude");
+
+    await held.ready();
+    held.child.kill("SIGKILL");
+    await held.done;
+
+    assert.ok(existsSync(join(home.directory, LOCK)));
+
+    const before = snapshot(home);
+    const refused = home.run("link", "revoke", "claude");
+
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /no longer runs/);
+    assert.match(refused.stderr, /rm -r '[^']*\/\.setup\.lock'/);
+    assert.deepEqual(snapshot(home), before);
+
+    rmSync(join(home.directory, LOCK), { recursive: true });
+    done(home, "link", "revoke", "claude");
+  } finally {
+    for (const held of holds) held.remove();
+
+    home.remove();
+  }
+});
+
+// A links file of exactly the given size with one link, "x".
+function filledFile(home: Home, bytes: number): string {
+  const line = `x core ${sha("x")} 1797638400 ${account(home)}\n`;
+  const content = `${line}#${"c".repeat(bytes - line.length - 2)}\n`;
+
+  assert.equal(Buffer.byteLength(content), bytes);
+  writeFileSync(join(home.directory, LINKS), content);
+
+  return content;
+}
+
+test("No link command writes a file that the Gateway would refuse for its size", () => {
+  const { home } = setUp();
+
+  try {
+    const content = filledFile(home, 8192);
+    const result = home.run("link", "level", "x", "extended");
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /larger than 8 KiB/);
+    assert.equal(home.read(LINKS), content);
+
+    // The same length is written, and a revoke makes the file shorter.
+    done(home, "link", "new-key", "x");
+    assert.equal(Buffer.byteLength(home.read(LINKS)), 8192);
+    assert.equal(parseLinksFile(home.read(LINKS)).length, 1);
+    done(home, "link", "revoke", "x");
+  } finally {
+    home.remove();
+  }
+});
+
+test("A file with a NUL byte is refused, and the script says how to get out", () => {
+  const { home } = setUp();
+
+  try {
+    const key = keyOf(done(home, "link", "add", "claude"), ORIGIN);
+
+    writeFileSync(
+      join(home.directory, LINKS), `${home.read(LINKS)}\u0000\u0000`
+    );
+
+    const content = home.read(LINKS);
+
+    assert.equal(lookUp(home, key), null);
+
+    for (const args of [
+      ["list"], ["add", "muse"], ["revoke", "claude"],
+      ["new-key", "claude"], ["level", "claude", "full"]
+    ]) {
+      const result = home.run("link", ...args);
+
+      assert.equal(result.status, 1, args.join(" "));
+      assert.match(result.stderr, /NUL byte/);
+      assert.match(result.stderr, /no named link works/);
+      assert.match(result.stderr, /[Dd]elete the file/);
+      assert.match(result.stderr, /\.\/setup\.sh link add/);
+      assert.equal(home.read(LINKS), content);
+    }
+  } finally {
+    home.remove();
+  }
+});
+
+test("The size is counted in bytes, whatever the language of the terminal is", () => {
+  const { home } = setUp();
+
+  try {
+    // 4096 letters of two bytes each: more than 8 KiB.
+    const content = `#${"é".repeat(4096)}\n`;
+
+    writeFileSync(join(home.directory, LINKS), content);
+
+    for (const locale of ["en_US.UTF-8", "zh_HK.UTF-8"]) {
+      const result = spawnSync(
+        "/bin/sh",
+        [join(home.directory, "setup.sh"), "link", "list"],
+        {
+          encoding: "utf8",
+          env: { PATH: USUAL_PATH, LANG: locale, LC_ALL: locale },
+          timeout: 30_000
+        }
+      );
+
+      assert.equal(result.status, 1, locale);
+      assert.match(result.stderr, /larger than 8 KiB/, locale);
+    }
+  } finally {
+    home.remove();
+  }
+});
+
+test("The time of a link's key is set by add and new-key and by nothing else", () => {
+  const { home } = setUp("full");
+
+  try {
+    const near = () => Math.floor(Date.now() / 1000);
+    const issued = () => parseLinksFile(home.read(LINKS))[0]!.issuedAt;
+    const age = (seconds: number) => writeFileSync(
+      join(home.directory, LINKS),
+      home.read(LINKS).replace(/ [0-9]{9,} /, ` ${seconds} `)
+    );
+
+    const key = keyOf(done(home, "link", "add", "claude"), ORIGIN);
+
+    assert.ok(Math.abs(issued() - near()) <= 5);
+
+    // A cut-off of the account, after the time of the link's key.
+    const cutOff = near() - 100;
+
+    age(cutOff - 100);
+    writeFileSync(
+      join(home.directory, "data/config/accounts.json"),
+      JSON.stringify([{
+        subject: account(home), instance: "friend-a", enabled: true,
+        permissionLevel: "full", revokedBefore: cutOff
+      }])
+    );
+
+    const registry = () => new FileAccountRegistry(
+      join(home.directory, "data/config/accounts.json")
+    );
+    const opens = (of: string) => {
+      const record = lookUp(home, of)!;
+
+      return registry().resolve(record.subject, record.issuedAt) !== null;
+    };
+
+    assert.equal(opens(key), false);
+
+    // Another level does not renew the key: it stays cut off.
+    done(home, "link", "level", "claude", "extended");
+    assert.equal(issued(), cutOff - 100);
+    assert.equal(opens(key), false);
+
+    const fresh = keyOf(done(home, "link", "new-key", "claude"), ORIGIN);
+
+    assert.ok(Math.abs(issued() - near()) <= 5);
+    assert.equal(opens(fresh), true);
+  } finally {
+    home.remove();
+  }
+});
+
+test("link level says when the account allows less, and link add that a used name goes on", () => {
+  const { home } = setUp("core");
+
+  try {
+    const added = done(home, "link", "add", "claude");
+
+    assert.match(added, /name that was used before/);
+    assert.match(added, /goes on from where that name stopped/);
+    assert.match(added, /To start fresh,\s+delete the old places first/);
+    assert.match(added, /\.\/setup\.sh readers forget/);
+
+    assert.match(
+      done(home, "link", "level", "claude", "full"),
+      /The account's level is core, which is lower/
+    );
+    assert.doesNotMatch(
+      done(home, "link", "level", "claude", "core"), /which is lower/
+    );
+  } finally {
+    home.remove();
+  }
+});
+
+// ---------------------------------------------- the reading places
+
+const STATE = "data/state/whats-new.json";
+
+interface FakeDocker {
+  // The state of the Gateway's container, "none" for no container.
+  state?: "running" | "paused" | "restarting" | "exited" | "created" |
+    "dead" | "none";
+  // Exit status of "ps" when it asks for this state.
+  psFails?: "paused" | "restarting" | "running";
+  // Exit status of "stop", "start" and "run".
+  stop?: number;
+  start?: number;
+  run?: number;
+  // Exit status of the question to the started Gateway.
+  exec?: number;
+  // Shell lines in place of "run" and before the end of "start".
+  runs?: string;
+  starts?: string;
+}
+
+// A program in place of docker: it writes down each call, and whether
+// the lock of setup.sh was held then. "sleep" is one that waits for
+// nothing.
+function fakeDocker(home: Home, given: FakeDocker = {}) {
+  const record = join(home.directory, "docker.calls");
+  const lock = join(home.directory, LOCK);
+  const bin = toolbox([...TOOLS, HASHER], {
+    ...AS_USER,
+    sleep: "exit 0",
+    docker: [
+      // "Which containers has the project": none, and not written down.
+      `[ "$1" != ps ] || exit 0`,
+      `held=free; [ -d '${lock}' ] && held=locked`,
+      `printf '%s ' "$held" "$@" >> '${record}'`,
+      `printf '\\n' >> '${record}'`,
+      `case $2 in`,
+      `    ps)`,
+      ...(given.psFails
+        ? [`        case "$*" in *"--status ${given.psFails} "*) exit 1 ;; esac`]
+        : []),
+      `        case "$*" in *"--status ${given.state ?? "running"} "*) echo 0f0f ;; esac`,
+      `        exit 0 ;;`,
+      `    stop) exit ${given.stop ?? 0} ;;`,
+      `    start) ${given.starts ?? ":"}`,
+      `        exit ${given.start ?? 0} ;;`,
+      `    run) ${given.runs ?? `exit ${given.run ?? 0}`} ;;`,
+      `    exec) exit ${given.exec ?? 0} ;;`,
+      `esac`,
+      `exit 64`
+    ].join("\n")
+  });
+
+  return {
+    bin,
+    path: `${bin}:/bin:/usr/bin`,
+    record,
+    // Each call as "locked compose stop gateway". The question to the
+    // started Gateway is told as "locked asks".
+    calls: () => existsSync(record)
+      ? readFileSync(record, "utf8").trim().split("\n")
+        .map(line => line.trim())
+        .filter(line => line.startsWith("locked") || line.startsWith("free"))
+        .map(line => line.replace(/compose exec -T gateway node .*/, "asks"))
+      : [],
+    remove: () => rmSync(bin, { recursive: true, force: true })
+  };
+}
+
+const RUN = "compose run --rm --no-deps -T gateway dist/readers-cli.js";
+const PS = ["paused", "restarting", "running"]
+  .map(state => `locked compose ps -q --status ${state} gateway`);
+
+function withDocker(
+  given: FakeDocker,
+  body: (home: Home, docker: ReturnType<typeof fakeDocker>) => void
+) {
+  const { home } = setUp();
+  const docker = fakeDocker(home, given);
+
+  try {
+    body(home, docker);
+  } finally {
+    docker.remove();
+    home.remove();
+  }
+}
+
+test("readers lists in a one-off container and leaves the Gateway running", () => {
+  withDocker({}, (home, docker) => {
+    const result = home.runWith(docker.bin, "readers");
+
+    assert.equal(result.status, 0, result.stderr);
+    // No lock, no stop: it only reads.
+    assert.deepEqual(docker.calls(), [`free ${RUN} list`]);
+    assert.ok(!existsSync(join(home.directory, LOCK)));
+  });
+});
+
+test("readers says so when the list cannot be had", () => {
+  withDocker({ run: 1 }, (home, docker) => {
+    const result = home.runWith(docker.bin, "readers");
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /list of reading places is not complete/);
+    assert.match(result.stderr, /docker compose up -d --build/);
+  });
+});
+
+test("readers forget stops the Gateway, runs the command and starts it again", () => {
+  withDocker({}, (home, docker) => {
+    const result = home.runWith(
+      docker.bin, "readers", "forget", "claude", "digest"
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(docker.calls(), [
+      ...PS,
+      "locked compose stop gateway",
+      `locked ${RUN} forget claude digest`,
+      "locked compose start gateway",
+      "locked asks"
+    ]);
+    assert.match(result.stdout, /The Gateway is started again/);
+    assert.match(result.stdout, /holds every reading place for 10 minutes/);
+    assert.ok(!existsSync(join(home.directory, LOCK)));
+  });
+});
+
+test("readers forget: a container that does not run is left as it is", () => {
+  for (const state of ["exited", "created", "dead", "none"] as const) {
+    withDocker({ state }, (home, docker) => {
+      const result = home.runWith(docker.bin, "readers", "forget", "claude");
+
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(docker.calls(), [
+        ...PS, `locked ${RUN} forget claude`
+      ], state);
+      assert.match(result.stdout, /was not running/);
+      assert.doesNotMatch(result.stdout, /10 minutes/);
+    });
+  }
+});
+
+test("readers forget refuses a paused or restarting Gateway and says what to do", () => {
+  const cases = [
+    ["paused", /is paused[\s\S]*docker compose unpause gateway/],
+    ["restarting", /restarting again and again[\s\S]*docker compose stop gateway/]
+  ] as const;
+
+  for (const [state, said] of cases) {
+    withDocker({ state }, (home, docker) => {
+      const result = home.runWith(docker.bin, "readers", "forget", "claude");
+
+      assert.equal(result.status, 1, state);
+      assert.match(result.stderr, said);
+      assert.match(result.stderr, /No reading place was removed/);
+      assert.ok(
+        docker.calls().every(call => call.includes(" compose ps ")), state
+      );
+      assert.ok(!existsSync(join(home.directory, LOCK)));
+    });
+  }
+});
+
+test("readers forget: a state that Docker cannot tell is not \"not running\"", () => {
+  for (const psFails of ["paused", "restarting", "running"] as const) {
+    withDocker({ psFails, state: "none" }, (home, docker) => {
+      const result = home.runWith(docker.bin, "readers", "forget", "claude");
+
+      assert.equal(result.status, 1, psFails);
+      assert.match(result.stderr, /could not ask Docker/);
+      assert.ok(
+        docker.calls().every(call => call.includes(" compose ps ")), psFails
+      );
+    });
+  }
+});
+
+test("readers forget: whatever fails, the Gateway is started again and the outcome is said", () => {
+  const nothing = /No reading place was removed/;
+  const unknown = /not known whether/;
+  const cases: [FakeDocker, RegExp, RegExp | null][] = [
+    // The command refused, or did not take the words: nothing changed.
+    [{ run: 1 }, nothing, unknown],
+    [{ run: 2 }, nothing, unknown],
+    // The container did not run, or was killed: it cannot be told.
+    [{ run: 125 }, unknown, nothing],
+    [{ run: 137 }, unknown, nothing],
+    // It would not stop: the command is not run.
+    [{ stop: 1 }, /could not be stopped\. No reading place was removed/, null]
+  ];
+
+  for (const [given, said, unsaid] of cases) {
+    withDocker(given, (home, docker) => {
+      const result = home.runWith(docker.bin, "readers", "forget", "claude");
+      const label = JSON.stringify(given);
+
+      assert.equal(result.status, 1, label);
+      assert.match(result.stderr, said, label);
+      if (unsaid) assert.doesNotMatch(result.stderr, unsaid, label);
+      assert.equal(
+        docker.calls().filter(c => c === "locked compose start gateway")
+          .length, 1, label
+      );
+      assert.equal(
+        docker.calls().some(c => c.includes(" run ")),
+        given.stop === undefined,
+        label
+      );
+      assert.ok(!existsSync(join(home.directory, LOCK)), label);
+    });
+  }
+});
+
+test("readers forget says when the Gateway could not be started, or does not answer", () => {
+  const cases: [FakeDocker, RegExp, number][] = [
+    [{ start: 1 }, /Gateway is NOT running[\s\S]*docker compose up -d/, 0],
+    // Started, and it stops again: asked a number of times, then said.
+    [{ exec: 1 }, /does not answer[\s\S]*docker compose logs/, 15]
+  ];
+
+  for (const [given, said, asked] of cases) {
+    for (const run of [0, 1]) {
+      withDocker({ ...given, run }, (home, docker) => {
+        const result = home.runWith(docker.bin, "readers", "forget", "claude");
+
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, said);
+        assert.match(
+          result.stderr,
+          run === 0 ? /The place was removed/ : /No reading place was removed/
+        );
+        assert.ok(!result.stdout.includes("is started again"));
+        assert.equal(
+          docker.calls().filter(c => c === "locked asks").length, asked
+        );
+        // Said once.
+        assert.equal(
+          docker.calls().filter(c => c === "locked compose start gateway")
+            .length, 1
+        );
+        assert.ok(!existsSync(join(home.directory, LOCK)));
+      });
+    }
+  }
+});
+
+// The script in a process group of its own, so that a signal reaches it
+// and the program it waits for, as Ctrl-C and a closed terminal do.
+async function signalled(
+  shell: string,
+  signal: NodeJS.Signals,
+  // The signal is sent when the fake docker has been called so.
+  moments: string[]
+) {
+  const { home } = setUp();
+  // Long enough for the signal; "sleep" of the toolbox does not wait.
+  const wait = "/bin/sleep 2";
+  const docker = fakeDocker(home, {
+    runs: `${wait}; exit 0`, starts: wait
+  });
+  const child = spawn(
+    shell, [join(home.directory, "setup.sh"), "readers", "forget", "claude"],
+    { env: { PATH: docker.bin }, detached: true }
+  );
+  let out = "";
+  let err = "";
+
+  child.stdout.on("data", part => { out += part; });
+  child.stderr.on("data", part => { err += part; });
+
+  const done = new Promise<number | null>(
+    resolve => child.on("close", code => resolve(code))
+  );
+
+  try {
+    let seen = 0;
+
+    for (const moment of moments) {
+      const deadline = Date.now() + 10_000;
+
+      for (;;) {
+        const calls = docker.calls();
+        const at = calls.findIndex(
+          (call, index) => index >= seen && call.includes(moment)
+        );
+
+        if (at >= 0) {
+          seen = at + 1;
+          break;
+        }
+
+        assert.ok(Date.now() < deadline, `no call "${moment}"`);
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+
+      await new Promise(resolve => setTimeout(resolve, 200));
+      process.kill(-child.pid!, signal);
+    }
+
+    const status = await done;
+
+    return {
+      status, out, err, calls: docker.calls(),
+      locked: existsSync(join(home.directory, LOCK))
+    };
+  } finally {
+    if (child.exitCode === null) {
+      try {
+        process.kill(-child.pid!, "SIGKILL");
+      } catch {
+        // It has ended.
+      }
+    }
+
+    docker.remove();
+    home.remove();
+  }
+}
+
+const SHELLS = ["/bin/sh", ...(where("dash") ? [where("dash")!] : [])];
+
+test("readers forget, stopped by a signal, starts the Gateway again, says so and frees the lock", async () => {
+  const cases: [NodeJS.Signals, string[]][] = [
+    ["SIGINT", [" run "]],
+    ["SIGHUP", [" run "]],
+    ["SIGTERM", [" run "]],
+    // During the start of the Gateway, once and twice.
+    ["SIGINT", ["compose start"]],
+    ["SIGHUP", ["compose start"]],
+    ["SIGINT", [" run ", "compose start"]],
+    ["SIGINT", ["compose start", "compose start"]]
+  ];
+
+  for (const shell of SHELLS) {
+    for (const [signal, moments] of cases) {
+      const result = await signalled(shell, signal, moments);
+      const label = `${shell} ${signal} ${moments.join(",")}`;
+
+      assert.equal(result.status, 130, `${label}\n${result.err}`);
+      assert.match(result.out, /The Gateway is started again/, label);
+      assert.equal(result.calls.at(-1), "locked asks", label);
+      assert.equal(result.locked, false, label);
+      if (moments[0] === " run ") {
+        assert.match(result.err, /not known whether the place/, label);
+      }
+    }
+  }
+});
+
+test("The lock message of a cut-off forget names the command that starts the Gateway", () => {
+  for (const stopped of [true, false]) {
+    withDocker({}, (home, docker) => {
+      mkdirSync(join(home.directory, LOCK));
+      if (stopped) {
+        writeFileSync(join(home.directory, LOCK, "gateway-stopped"), "");
+      }
+
+      const result = home.runWith(docker.bin, "readers", "forget", "claude");
+
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /rm -r '[^']*\.setup\.lock'/);
+      assert.equal(
+        /may still be stopped[\s\S]*docker compose up -d/.test(result.stderr),
+        stopped
+      );
+    });
+  }
+});
+
+test("The mark that the Gateway was stopped is in the lock from before the stop", () => {
+  withDocker({
+    runs: `[ -e '.setup.lock/gateway-stopped' ] && exit 0; exit 1`
+  }, (home, docker) => {
+    const result = home.runWith(docker.bin, "readers", "forget", "claude");
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+});
+
+test("readers forget takes the words the command takes, and no other", () => {
+  withDocker({}, (home, docker) => {
+    for (const args of WORDS.taken) {
+      const before = docker.calls().length;
+      const result = home.runWith(docker.bin, "readers", "forget", ...args);
+
+      assert.equal(result.status, 0, `${JSON.stringify(args)}${result.stderr}`);
+      assert.ok(docker.calls().slice(before)
+        .includes(`locked ${RUN} forget ${args.join(" ")}`));
+    }
+
+    const before = docker.calls().length;
+
+    for (const args of WORDS.refused) {
+      const result = home.runWith(docker.bin, "readers", "forget", ...args);
+
+      assert.equal(result.status, 1, JSON.stringify(args));
+      assert.match(result.stderr, /names are those/, JSON.stringify(args));
+    }
+
+    assert.equal(docker.calls().length, before);
+  });
+});
+
+test("readers refuses wrong words and a lock before it touches anything", () => {
+  withDocker({}, (home, docker) => {
+    for (const args of [
+      ["forget"], ["forget", "a", "b", "c"], ["list"], ["claude"]
+    ]) {
+      const result = home.runWith(docker.bin, "readers", ...args);
+
+      assert.notEqual(result.status, 0, args.join("|"));
+    }
+
+    mkdirSync(join(home.directory, LOCK));
+    assert.match(
+      home.runWith(docker.bin, "readers", "forget", "claude").stderr,
+      /another \.\/setup\.sh/
+    );
+    assert.deepEqual(docker.calls(), []);
+  });
+
+  const empty = installation();
+  const docker = fakeDocker(empty);
+
+  try {
+    for (const args of [[], ["forget", "claude"]]) {
+      assert.match(
+        empty.runWith(docker.bin, "readers", ...args).stderr,
+        /not set up yet/
+      );
+    }
+
+    assert.deepEqual(docker.calls(), []);
+  } finally {
+    docker.remove();
+    empty.remove();
+  }
+});
+
+test("readers through the command of the image: the printed names are the ones forget takes", () => {
+  const { home } = setUp();
+  const root = join(import.meta.dirname, "..");
+  const place = { place: 1797638400, previous: 1797638300,
+    at: 1797638460, seen: [] };
+  const scope = "friend-a-0123456789ab";
+
+  writeFileSync(join(home.directory, STATE), JSON.stringify({
+    version: 1,
+    marks: {
+      [scope]: { default: place, claude: place },
+      [`${scope}_claude`]: { claude: place }
+    }
+  }));
+
+  // "run … dist/readers-cli.js <words>": the words go to the source.
+  const docker = fakeDocker(home, {
+    runs: `shift 7; cd '${root}' && ` +
+      `WHATTHEBRIDGE_STATE_DIR='${join(home.directory, "data", "state")}' ` +
+      `WHATTHEBRIDGE_LISTEN_PORT=1 ` +
+      `exec '${process.execPath}' --import tsx src/readers-cli.ts "$@"`
+  });
+
+  try {
+    const listed = home.runWith(docker.path, "readers");
+
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.match(listed.stdout, /^default +claude /m);
+    assert.match(listed.stdout, /^claude +claude /m);
+
+    const forgot = home.runWith(
+      docker.path, "readers", "forget", "default", "claude"
+    );
+
+    assert.equal(forgot.status, 0, forgot.stderr);
+    assert.deepEqual(
+      Object.keys(JSON.parse(home.read(STATE)).marks[scope]), ["default"]
+    );
+
+    const none = home.runWith(docker.path, "readers", "forget", "nobody");
+
+    assert.equal(none.status, 1);
+    assert.match(none.stderr, /No reading place was removed/);
+  } finally {
+    docker.remove();
+    home.remove();
   }
 });

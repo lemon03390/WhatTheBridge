@@ -7,8 +7,8 @@
 // answered while connected; and it moves for nobody who has gone.
 //
 // The bridge of these tests keeps an archive and answers as the real
-// one: messages at or after "since", the newest when more than the
-// limit match.
+// one: messages at or after "since" and before "until", the newest
+// when more than the limit match.
 
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
@@ -32,14 +32,20 @@ import {
   DEFAULT_LIMIT,
   FIRST_LOOK_SECONDS,
   FileWhatsNewStore,
+  MAX_LIMIT,
+  MAX_LINK_READERS,
   MAX_READERS,
   MemoryWhatsNewStore,
   OVERLAP_SECONDS,
   READER_IDLE_SECONDS,
+  SETTLE_SECONDS,
   STATE_FILE,
+  WHATS_NEW_LINK_TOOL,
   WHATS_NEW_TOOL,
+  createSettling,
   whatsNew,
   type Place,
+  type Settling,
   type ToolResult,
   type WhatsNewStore
 } from "../src/whats-new.js";
@@ -113,10 +119,19 @@ function stamp(item: Message): number {
 // gives it (internal/store/store.go, internal/mcpserver/recent.go).
 function answerFor(archive: Message[], args: Record<string, unknown>) {
   const since = Date.parse(String(args.since)) / 1000;
-  const limit = typeof args.limit === "number" ? args.limit : 200;
+  const until = args.until === undefined
+    ? Infinity
+    : Date.parse(String(args.until)) / 1000;
+  const limit = Math.min(
+    500,
+    typeof args.limit === "number" ? args.limit : 200
+  );
+
+  // The real bridge refuses such a call.
+  assert.ok(until > since, "until must be after since");
 
   const matching = archive
-    .filter(item => stamp(item) >= since)
+    .filter(item => stamp(item) >= since && stamp(item) < until)
     .filter(item => args.include_from_me === true || !item.from_me)
     .sort((a, b) => stamp(b) - stamp(a));
 
@@ -156,10 +171,18 @@ function ids(structured: Record<string, unknown> | null): string[] {
     .sort();
 }
 
-// A bridge with an archive, and a clock.
-function world(store: WhatsNewStore = new MemoryWhatsNewStore()) {
+// A bridge with an archive, and a clock. With "settles" the Gateway
+// of this world has just started and settles as app.ts makes it do;
+// without, no look settles.
+function world(
+  store: WhatsNewStore = new MemoryWhatsNewStore(),
+  settles = false
+) {
   const state = {
     seconds: T0,
+    // How far the clock of the host was set forward, so that
+    // "seconds - jumped" is the time that really went by.
+    jumped: 0,
     calls: [] as BridgeCall[],
     archive: [] as Message[],
     status: text({ connected: true, logged_in: true, pairing: false }),
@@ -172,14 +195,30 @@ function world(store: WhatsNewStore = new MemoryWhatsNewStore()) {
     cancelled: false
   };
 
+  // The settling of each instance. A new one is a new start.
+  const elapsed = () => (state.seconds - state.jumped) * 1000;
+  let settlingOf = createSettling(elapsed);
+  const settling = (scope: string): Settling =>
+    settlingOf(scope.startsWith("friend-b") ? "friend-b" : "friend-a");
+  const restart = () => {
+    settlingOf = createSettling(elapsed);
+  };
+
+  // A scope with "_" is that of a named link, as app.ts makes it:
+  // the account's scope, "_" and the name of the link.
   async function look(
     args: Record<string, unknown> = {},
     scope = "friend-a"
   ) {
+    const [firstScope, name] = scope.split("_");
     const result = await whatsNew(
       {
         store,
         scope,
+        ...(name === undefined
+          ? {}
+          : { link: { name, firstScope: firstScope! } }),
+        ...(settles ? { settling: settling(scope) } : {}),
         now: () => state.seconds * 1000 + 250,
         cancelled: () => state.cancelled
       },
@@ -225,7 +264,7 @@ function world(store: WhatsNewStore = new MemoryWhatsNewStore()) {
   const place = (reader = "default", scope = "friend-a") =>
     store.get(scope, reader);
 
-  return { state, store, look, asked, place };
+  return { state, store, look, asked, place, restart };
 }
 
 async function captureLogs<T>(
@@ -293,7 +332,8 @@ test("The first look covers the last 24 hours and sets the place", async () => {
     place: T0 - 500 - OVERLAP_SECONDS,
     previous: T0 - FIRST_LOOK_SECONDS,
     at: T0,
-    seen: [hash("NEWEST")]
+    seen: [hash("NEWEST")],
+    times: [T0 - 500]
   });
 });
 
@@ -345,7 +385,7 @@ test("The next look starts where the last one stopped and shows only what is new
   assert.equal(second.structured?.total, 1);
   assert.match(second.text, /1 message\./);
   assert.doesNotMatch(second.text, /text of A/);
-  assert.doesNotMatch(second.text, /first look|same start/);
+  assert.doesNotMatch(second.text, /first look|a repeat/);
 
   w.state.seconds = T0 + 2 * HOUR;
 
@@ -525,17 +565,17 @@ test("repeat starts where the last call started and shows everything again", asy
   const repeated = await w.look({ repeat: true });
 
   assert.equal(repeated.structured?.repeated, true);
+  // Two answers back: here, where the first look started.
   assert.equal(
     repeated.structured?.since,
-    iso(T0 - 5000 - OVERLAP_SECONDS)
+    iso(T0 - FIRST_LOOK_SECONDS)
   );
   // Everything from that start, also what was shown.
   assert.deepEqual(ids(repeated.structured), ["MID", "NEW", "OLD"]);
-  assert.match(repeated.text, /\(the same start as your last call\)/);
+  assert.ok(repeated.text.includes(REPEAT_FURTHER));
   assert.equal(repeated.structured?.place_moved, true);
   assert.equal(w.place()?.place, T0 + 4000 - OVERLAP_SECONDS);
-  // The start of the look it repeats is kept: repeat can be asked
-  // again.
+  // A repeat keeps the starts: repeat can be asked again.
   assert.equal(w.place()?.previous, T0 - 5000 - OVERLAP_SECONDS);
 
   // Without repeat the next look is an ordinary one.
@@ -818,12 +858,13 @@ test("More messages than fit: the answer names the call for the older ones", asy
 
   // The older ones are before the oldest message of this answer.
   const since = iso(T0 - FIRST_LOOK_SECONDS);
-  const until = iso(T0 - 4000);
+  const until = iso(T0 - 4000 + 1);
 
   assert.ok(said.includes(
-    `call recent_messages with since ${since} and until ${until}.`
+    `call recent_messages with since ${since}, until ${until} ` +
+    `and limit ${MAX_LIMIT}.`
   ));
-  assert.deepEqual(structured?.older, { since, until });
+  assert.deepEqual(structured?.older, { since, until, limit: MAX_LIMIT });
 
   // The place moves all the same.
   assert.equal(structured?.place_moved, true);
@@ -840,6 +881,366 @@ test("More messages than fit: the answer names the call for the older ones", asy
   assert.equal(once.structured?.older, null);
   assert.match(once.text, /1 message\./);
   assert.doesNotMatch(once.text, /only the newest|did not fit|than fit/);
+});
+
+// The ids that the call suggested for the older messages returns.
+function olderIds(
+  archive: Message[],
+  structured: Record<string, unknown> | null
+): string[] {
+  const older = structured?.older as Record<string, unknown>;
+
+  return answerFor(archive, older).chats
+    .flatMap(chat => chat.messages)
+    .map(item => item.id);
+}
+
+test("The suggested older call loses nothing in the second of the cut", async () => {
+  // Five messages in one second (an album) and one later: the cut of
+  // a limit of 3 falls inside that second.
+  for (const second of [T0 - 1000, T0 - FIRST_LOOK_SECONDS]) {
+    const w = world();
+    const album = [1, 2, 3, 4, 5].map(n => message(`ALBUM-${n}`, second));
+
+    w.state.archive = [...album, message("LATER", second + 100)];
+
+    const { structured, text: said } = await w.look({ limit: 3 });
+    const older = structured?.older as { since: string; until: string };
+
+    assert.equal(structured?.truncated, true);
+    assert.deepEqual(
+      [...new Set([
+        ...ids(structured),
+        ...olderIds(w.state.archive, structured)
+      ])].sort(),
+      w.state.archive.map(item => item.id).sort()
+    );
+    assert.ok(Date.parse(older.until) > Date.parse(older.since));
+    assert.ok(said.includes(
+      `with since ${older.since}, until ${older.until} and limit 500.`
+    ));
+    assert.match(said, /may come again/);
+  }
+});
+
+test("The suggested older call asks for the user's own messages when the look did", async () => {
+  const w = world();
+
+  w.state.archive = [
+    message("MINE-OLD", T0 - 3000, CHAT, true),
+    message("THEIRS", T0 - 2000),
+    message("MINE-NEW", T0 - 1000, CHAT, true)
+  ];
+
+  const { structured, text: said } =
+    await w.look({ include_from_me: true, limit: 2 });
+
+  assert.ok(olderIds(w.state.archive, structured).includes("MINE-OLD"));
+  assert.equal(
+    (structured?.older as Record<string, unknown>).include_from_me,
+    true
+  );
+  assert.match(said, /, limit 500 and include_from_me true\./);
+});
+
+// A reader with three messages shown in an answer that was lost.
+async function lostAnswer() {
+  const w = world();
+
+  w.state.archive = [
+    message("a", T0 - 3000),
+    message("b", T0 - 2000),
+    message("c", T0 - 10)
+  ];
+  assert.deepEqual(ids((await w.look()).structured), ["a", "b", "c"]);
+  w.state.seconds = T0 + 60;
+
+  return w;
+}
+
+test("A plain call again after a lost answer keeps what repeat can recover", async () => {
+  for (const retries of [1, 2]) {
+    const w = await lostAnswer();
+    const kept = w.place();
+
+    for (let i = 0; i < retries; i++) {
+      assert.deepEqual(ids((await w.look()).structured), []);
+    }
+
+    // Nothing new: nothing is written.
+    assert.deepEqual(w.place(), kept);
+
+    const again = await w.look({ repeat: true });
+
+    assert.deepEqual(ids(again.structured), ["a", "b", "c"], String(retries));
+  }
+});
+
+test("An empty look a day later still keeps what repeat can recover", async () => {
+  const w = await lostAnswer();
+
+  // The time of the look is noted again, and nothing else changes.
+  w.state.seconds = T0 + AT_REFRESH_SECONDS;
+  await w.look();
+  assert.equal(w.place()?.at, T0 + AT_REFRESH_SECONDS);
+
+  assert.deepEqual(
+    ids((await w.look({ repeat: true })).structured),
+    ["a", "b", "c"]
+  );
+});
+
+test("After a look with new messages, repeat starts at that look", async () => {
+  const w = await lostAnswer();
+
+  w.state.archive.push(message("d", T0 + 30));
+  assert.deepEqual(ids((await w.look()).structured), ["d"]);
+  await w.look({ peek: true });
+  await w.look();
+
+  // Over the look that showed d and the one before it.
+  assert.deepEqual(
+    ids((await w.look({ repeat: true })).structured),
+    ["a", "b", "c", "d"]
+  );
+});
+
+// What an assistant gets that follows the answer: the suggested call,
+// and, only when the text says so, the calls after it while the
+// bridge says truncated.
+function follow(
+  archive: Message[],
+  structured: Record<string, unknown> | null,
+  said: string
+): string[] {
+  let call = { ...(structured?.older as Record<string, unknown>) };
+  const since = Date.parse(String(call.since)) / 1000;
+  const found: string[] = [];
+  const pages = /While that answer says truncated is true/.test(said);
+
+  for (let calls = 0; calls < 20; calls++) {
+    const answer = answerFor(archive, call);
+    const list = answer.chats.flatMap(chat => chat.messages);
+
+    found.push(...list.map(item => item.id));
+
+    if (!answer.truncated || !pages) return found;
+
+    const before = Date.parse(String(call.until)) / 1000;
+    let until = Math.min(...list.map(stamp)) + 1;
+
+    // The same until again: one second off it.
+    if (until >= before) until = before - 1;
+
+    if (until <= since) return found;
+
+    call = { ...call, until: iso(until) };
+  }
+
+  assert.fail("the paging does not end");
+}
+
+// Messages three to a second, in two chats, the last ones at T0 - 100.
+function crowd(count: number): Message[] {
+  return Array.from({ length: count }, (_, n) => message(
+    `C${n}`,
+    T0 - 100 - Math.floor((count - 1 - n) / 3),
+    n % 2 === 0 ? CHAT : OTHER_CHAT
+  ));
+}
+
+function missing(archive: Message[], got: string[]): string[] {
+  const have = new Set(got);
+
+  return archive.map(item => item.id).filter(id => !have.has(id));
+}
+
+test("Following the older call to its end reports every message", async () => {
+  const w = world();
+
+  w.state.archive = crowd(1500);
+
+  const { structured, text: said } = await w.look();
+
+  assert.deepEqual(
+    missing(w.state.archive, [
+      ...ids(structured),
+      ...follow(w.state.archive, structured, said)
+    ]),
+    []
+  );
+  assert.equal(
+    (structured?.older as Record<string, unknown>).limit,
+    MAX_LIMIT
+  );
+  assert.ok(said.includes(
+    "While that answer says truncated is true, call again with the " +
+    "same arguments, but until set to one second after the oldest " +
+    "message in that answer, in any chat. If that would not change " +
+    `until, more than ${MAX_LIMIT} messages share one second: take ` +
+    "one second off until instead, and tell the user that " +
+    "list_messages has the rest of that second. Stop when until is " +
+    "not after since."
+  ));
+});
+
+test("Exactly as many left out as the bridge's default: the older call has them all", async () => {
+  const w = world();
+
+  // One message to a second.
+  w.state.archive = Array.from(
+    { length: 2 * DEFAULT_LIMIT },
+    (_, n) => message(`E${n}`, T0 - 1000 + n)
+  );
+
+  const { structured } = await w.look();
+  const older = structured?.older as Record<string, unknown>;
+
+  assert.equal(ids(structured).length, DEFAULT_LIMIT);
+  assert.deepEqual(
+    missing(w.state.archive, [
+      ...ids(structured),
+      ...olderIds(w.state.archive, structured)
+    ]),
+    []
+  );
+  assert.equal(answerFor(w.state.archive, older).truncated, false);
+});
+
+test("More messages in one second than one answer holds: the paging ends and reaches the older ones", async () => {
+  const w = world();
+  const before = [1, 2, 3].map(n => message(`BEFORE-${n}`, T0 - 2000 + n));
+  const burst = Array.from(
+    { length: MAX_LIMIT + 50 },
+    (_, n) => message(`B${n}`, T0 - 1000)
+  );
+
+  w.state.archive = [...before, ...burst, message("AFTER", T0 - 500)];
+
+  const { structured, text: said } = await w.look();
+  const got = [
+    ...ids(structured),
+    ...follow(w.state.archive, structured, said)
+  ];
+
+  // Only messages of the crowded second are out of reach, and no
+  // more of them than one answer cannot hold.
+  const lost = missing(w.state.archive, got);
+
+  assert.ok(lost.every(id => /^B\d+$/.test(id)), lost.join(" "));
+  assert.ok(lost.length <= 50, String(lost.length));
+});
+
+test("Messages with no time: the older call says what until to set", async () => {
+  for (const fromMe of [false, true]) {
+    const w = world();
+
+    w.state.recent = text({
+      chats: [{ jid: CHAT, messages: [{ id: "NOTIME" }] }],
+      total: 1,
+      truncated: true
+    });
+
+    const { structured, text: said } =
+      await w.look({ include_from_me: fromMe });
+    const since = iso(T0 - FIRST_LOOK_SECONDS);
+
+    assert.deepEqual(structured?.older, {
+      since,
+      until: null,
+      limit: MAX_LIMIT,
+      ...(fromMe ? { include_from_me: true } : {})
+    });
+    assert.ok(said.includes(
+      `call recent_messages with since ${since}, until set to one ` +
+      "second after the time of the oldest message below" +
+      (fromMe
+        ? `, limit ${MAX_LIMIT} and include_from_me true.`
+        : ` and limit ${MAX_LIMIT}.`)
+    ), said);
+  }
+});
+
+test("A stamp before since from the bridge: until is still after since", async () => {
+  const w = world();
+  const since = T0 - FIRST_LOOK_SECONDS;
+
+  w.state.recent = text({
+    chats: [{ jid: CHAT, messages: [message("EARLY", since - 100)] }],
+    total: 1,
+    truncated: true
+  });
+
+  const { structured } = await w.look();
+
+  assert.equal(
+    (structured?.older as Record<string, unknown>).until,
+    iso(since + 1)
+  );
+});
+
+test("The fake bridge keeps the contract of the real one", () => {
+  const archive = [
+    message("FIRST", T0),
+    message("MIDDLE", T0 + 1),
+    message("LAST", T0 + 2)
+  ];
+  const got = (args: Record<string, unknown>) =>
+    answerFor(archive, args).chats
+      .flatMap(chat => chat.messages)
+      .map(item => item.id);
+
+  // since is inclusive, until is exclusive.
+  assert.deepEqual(
+    got({ since: iso(T0), until: iso(T0 + 2) }),
+    ["FIRST", "MIDDLE"]
+  );
+
+  for (const until of [T0, T0 - 1]) {
+    assert.throws(
+      () => answerFor(archive, { since: iso(T0), until: iso(until) }),
+      /until must be after since/
+    );
+  }
+
+  // The newest are kept, and at most the bridge's maximum.
+  assert.deepEqual(got({ since: iso(T0), limit: 1 }), ["LAST"]);
+  assert.equal(answerFor(archive, { since: iso(T0), limit: 1 }).truncated, true);
+  assert.equal(
+    answerFor(crowd(MAX_LIMIT + 1), {
+      since: iso(T0 - 1000),
+      limit: MAX_LIMIT + 100
+    }).total,
+    MAX_LIMIT
+  );
+});
+
+test("A peek or a cancelled look does not move where repeat starts, and the words say so", async () => {
+  for (const kind of ["peek", "cancelled"]) {
+    const w = world();
+
+    w.state.archive = [message("A", T0 - 1000)];
+    await w.look();
+    w.state.archive.push(message("B", T0 + 100));
+    w.state.seconds = T0 + 200;
+    w.state.cancelled = kind === "cancelled";
+    await w.look({ peek: kind === "peek" });
+    w.state.cancelled = false;
+
+    const again = await w.look({ repeat: true });
+
+    assert.deepEqual(ids(again.structured), ["A", "B"], kind);
+    // Only a first look was noted: no look before it to reach.
+    assert.ok(again.text.includes(REPEAT_ONE), kind);
+  }
+
+  const rule = /at least your last look that showed new messages/;
+  const { repeat } = WHATS_NEW_TOOL.inputSchema.properties;
+
+  for (const words of [WHATS_NEW_TOOL.description, repeat.description]) {
+    assert.match(words, rule);
+    assert.match(words, /a peek never counts/);
+  }
 });
 
 test("What was shown does not use up the limit", async () => {
@@ -894,7 +1295,8 @@ test("More fresh messages than the limit: the newest, and the rest is not lost",
   assert.equal(second.structured?.truncated, true);
   assert.deepEqual(second.structured?.older, {
     since: iso(T0 - 10 - OVERLAP_SECONDS),
-    until: iso(T0 + 110)
+    until: iso(T0 + 111),
+    limit: MAX_LIMIT
   });
 
   // The one left out is at or after the new place and was not noted
@@ -932,11 +1334,12 @@ test("Cut by the bridge with nothing new in it: said as it is", async () => {
   // a message that was shown before.
   assert.deepEqual(second.structured?.older, {
     since: iso(T0 - 10 - OVERLAP_SECONDS),
-    until: iso(T0 - 10)
+    until: iso(T0 - 9),
+    limit: MAX_LIMIT
   });
   assert.ok(second.text.includes(
-    `call recent_messages with since ${iso(T0 - 10 - OVERLAP_SECONDS)} ` +
-    `and until ${iso(T0 - 10)}.`
+    `call recent_messages with since ${iso(T0 - 10 - OVERLAP_SECONDS)}, ` +
+    `until ${iso(T0 - 9)} and limit ${MAX_LIMIT}.`
   ));
 });
 
@@ -957,7 +1360,8 @@ test("Left out by the limit while a shown message is in the answer: the window s
   // N1 was left out. It is before N2, not before S2.
   assert.deepEqual(second.structured?.older, {
     since: iso(T0 - 11 - OVERLAP_SECONDS),
-    until: iso(T0 + 110)
+    until: iso(T0 + 111),
+    limit: MAX_LIMIT
   });
 
   w.state.seconds = T0 + 2 * HOUR;
@@ -1622,6 +2026,297 @@ test("The tool is described as it is", () => {
 
 // --------------------------------------------------- the state file
 
+// ------------------------------------------ what is remembered
+
+test("Only the hashes that can still match are kept, so a busy account is not asked for more and more", async () => {
+  const w = world();
+  const got: string[] = [];
+
+  for (let round = 0; round < 8; round++) {
+    // 100 new messages, two a second, ten minutes after the last.
+    const start = T0 + round * 600;
+
+    w.state.archive.push(...Array.from({ length: 100 }, (_, n) =>
+      message(`R${round}-${n}`, start + Math.floor(n / 2))));
+    w.state.seconds = start + 60;
+
+    got.push(...ids((await w.look()).structured));
+
+    assert.equal(w.place()?.seen.length, 100, `round ${round}`);
+  }
+
+  // Each message once: none twice, none missed.
+  assert.deepEqual(
+    [...got].sort(), w.state.archive.map(item => item.id).sort()
+  );
+
+  const limits = w.state.calls
+    .filter(call => call.name === "recent_messages")
+    .map(call => call.args.limit ?? DEFAULT_LIMIT);
+
+  assert.equal(Math.max(...limits as number[]), DEFAULT_LIMIT + 100);
+});
+
+test("A message at the very second of the place is still remembered", async () => {
+  const w = world();
+
+  w.state.archive = [
+    message("AT", T0 - OVERLAP_SECONDS - 10),
+    message("BEFORE", T0 - OVERLAP_SECONDS - 11),
+    message("NEWEST", T0 - 10)
+  ];
+  await w.look();
+
+  assert.equal(w.place()?.place, T0 - 10 - OVERLAP_SECONDS);
+  assert.deepEqual(
+    [...(w.place()?.seen ?? [])].sort(),
+    [hash("AT"), hash("NEWEST")].sort()
+  );
+  assert.deepEqual(ids((await w.look()).structured), []);
+});
+
+test("A state file written without the times of the hashes loads, shows nothing twice and shrinks", async () => {
+  const directory = temporaryDirectory();
+
+  try {
+    // As the version before wrote it: every hash ever shown, and the
+    // place 120 seconds before the newest message.
+    const newest = T0 - 3000;
+    const old = Array.from({ length: 400 }, (_, n) =>
+      message(`OLD${n}`, newest - 4000 + n));
+    const last = message("LAST", newest);
+
+    writeFileSync(join(directory, STATE_FILE), JSON.stringify({
+      version: 1,
+      marks: {
+        "friend-a": {
+          default: {
+            place: newest - OVERLAP_SECONDS,
+            previous: newest - 5000,
+            at: newest + 5,
+            seen: [...old.map(item => hash(item.id)), hash("LAST")]
+          }
+        }
+      }
+    }) + "\n");
+
+    const w = world(new FileWhatsNewStore(directory));
+
+    w.state.archive = [...old, last];
+
+    // Nothing new: the one that can still match stays and is not
+    // shown again.
+    assert.deepEqual(ids((await w.look()).structured), []);
+
+    w.state.archive.push(message("NEW", T0 - 10));
+    assert.deepEqual(ids((await w.look()).structured), ["NEW"]);
+    assert.deepEqual(w.place()?.seen, [hash("NEW")]);
+
+    // And after a restart it asks for one more only.
+    const again = world(new FileWhatsNewStore(directory));
+
+    again.state.archive = w.state.archive;
+    assert.deepEqual(ids((await again.look()).structured), []);
+    assert.equal(
+      again.state.calls.at(-1)?.args.limit, DEFAULT_LIMIT + 1
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("A hash of an old state file whose message is in the answer takes the message's time", async () => {
+  const store = new MemoryWhatsNewStore();
+
+  // Stamped ahead of the clock of the host, and shown once already.
+  store.set("friend-a", "default", {
+    place: T0 - 1000,
+    previous: T0 - 2000,
+    at: T0 - 900,
+    seen: [hash("AHEAD")]
+  });
+
+  const w = world(store);
+
+  w.state.archive = [
+    message("AHEAD", T0 + 5000),
+    message("NEW", T0 - 10)
+  ];
+
+  assert.deepEqual(ids((await w.look()).structured), ["NEW"]);
+  w.state.seconds = T0 + 600;
+  w.state.archive.push(message("LATER", T0 + 500));
+  assert.deepEqual(ids((await w.look()).structured), ["LATER"]);
+});
+
+test("A hash of an old state file whose message is not in the answer stays while it can match", async () => {
+  const store = new MemoryWhatsNewStore();
+
+  // The person's own message, shown by a look that asked for them.
+  store.set("friend-a", "default", {
+    place: T0 - 1000,
+    previous: T0 - 2000,
+    at: T0 - 870,
+    seen: [hash("MINE")]
+  });
+
+  const w = world(store);
+
+  w.state.archive = [message("MINE", T0 - 880, CHAT, true)];
+
+  // A look without them does not see it, and keeps its hash.
+  assert.deepEqual(ids((await w.look()).structured), []);
+  assert.deepEqual(w.place()?.seen, [hash("MINE")]);
+  assert.deepEqual(
+    ids((await w.look({ include_from_me: true })).structured), []
+  );
+});
+
+// An old state file: the place P, the time of the last look, and the
+// hash of the person's own message, which a look without them does
+// not get from the bridge. After a look that moves the place, a look
+// with them must still leave it out.
+for (const [name, at, mine, newest] of [
+  // The estimate is later than the place.
+  ["shortly after the last look", 130, 50, 160],
+  // A later quiet look: the message was stamped ahead of the clock.
+  ["after later quiet looks", 500, 300, 400],
+  // The clock ran ahead once: the time of the look is before the place.
+  ["after a clock that was set right", -1000, 50, 160]
+] as const) {
+  test(`An old hash is not dropped too early: ${name}`, async () => {
+    const P = T0 - 1000;
+    const store = new MemoryWhatsNewStore();
+
+    store.set("friend-a", "default", {
+      place: P,
+      previous: P - 1000,
+      at: P + at,
+      seen: [hash("MINE")]
+    });
+
+    const w = world(store);
+
+    w.state.archive = [
+      message("MINE", P + mine, CHAT, true),
+      message("NEW", P + newest)
+    ];
+
+    assert.deepEqual(ids((await w.look()).structured), ["NEW"]);
+    assert.equal(w.place()?.place, P + newest - OVERLAP_SECONDS);
+    assert.deepEqual(
+      ids((await w.look({ include_from_me: true })).structured), []
+    );
+  });
+}
+
+test("An old hash whose message is in the answer and before the new place is dropped", async () => {
+  const store = new MemoryWhatsNewStore();
+
+  // The estimate (the time of the last look) is after the new place,
+  // the message itself is before it.
+  store.set("friend-a", "default", {
+    place: T0 - 1000,
+    previous: T0 - 2000,
+    at: T0 - 50,
+    seen: [hash("OLD")]
+  });
+
+  const w = world(store);
+
+  w.state.archive = [message("OLD", T0 - 990), message("NEW", T0 - 10)];
+
+  assert.deepEqual(ids((await w.look()).structured), ["NEW"]);
+  assert.deepEqual(w.place()?.seen, [hash("NEW")]);
+});
+
+test("A hash one second before the place is dropped", async () => {
+  const w = world();
+
+  w.state.archive = [message("A", T0 - 500)];
+  await w.look();
+  assert.deepEqual(w.place()?.seen, [hash("A")]);
+
+  // The new place is one second after A.
+  w.state.archive.push(message("B", T0 - 499 + OVERLAP_SECONDS));
+  await w.look();
+
+  assert.equal(w.place()?.place, T0 - 499);
+  assert.deepEqual(w.place()?.seen, [hash("B")]);
+});
+
+test("A look with nothing new writes the times of an old state file once", async () => {
+  const directory = temporaryDirectory();
+
+  try {
+    const old = {
+      place: T0 - 1000,
+      previous: T0 - 2000,
+      at: T0 - 900,
+      seen: [hash("KEPT")]
+    };
+
+    writeFileSync(join(directory, STATE_FILE), JSON.stringify({
+      version: 1,
+      marks: { "friend-a": { default: old } }
+    }) + "\n");
+
+    const w = world(new FileWhatsNewStore(directory));
+
+    await w.look();
+
+    assert.deepEqual(stored(directory), {
+      version: 1,
+      marks: {
+        "friend-a": {
+          // Written, so the time of the look is noted too.
+          default: { ...old, at: T0, times: [T0 - 1000 + OVERLAP_SECONDS] }
+        }
+      }
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("The times of the hashes are saved; a list of times that does not fit is not used and loses nothing", async () => {
+  const directory = temporaryDirectory();
+
+  try {
+    const first = world(new FileWhatsNewStore(directory));
+
+    first.state.archive = [message("A", T0 - 30)];
+    await first.look();
+
+    const saved = new FileWhatsNewStore(directory);
+
+    assert.deepEqual(saved.get("friend-a", "default")?.times, [T0 - 30]);
+
+    for (const times of [[], [1, 2], ["x"], [-1], "no"]) {
+      writeFileSync(join(directory, STATE_FILE), JSON.stringify({
+        version: 1,
+        marks: {
+          "friend-a": {
+            default: { ...GOOD, seen: ["abcdef0123456789"], times }
+          }
+        }
+      }));
+
+      const read = await captureLogs(async () =>
+        new FileWhatsNewStore(directory));
+
+      assert.deepEqual(
+        read.value.get("friend-a", "default"),
+        { ...GOOD, seen: ["abcdef0123456789"] },
+        JSON.stringify(times)
+      );
+      assert.deepEqual(read.lines, []);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 function temporaryDirectory(): string {
   return mkdtempSync(join(tmpdir(), "whatthebridge-whats-new-"));
 }
@@ -1658,7 +2353,8 @@ test("Places written to a state directory survive a restart", async () => {
       place: T0 - 30 - OVERLAP_SECONDS,
       previous: T0 - FIRST_LOOK_SECONDS,
       at: T0,
-      seen: [hash("SECRET-ID")]
+      seen: [hash("SECRET-ID")],
+      times: [T0 - 30]
     };
 
     assert.deepEqual(JSON.parse(content), {
@@ -2090,6 +2786,9 @@ test("Through a connector key: listed, served by the own bridge only", async () 
     assert.equal(own[0]?.description, WHATS_NEW_TOOL.description);
     assert.deepEqual(logged(fixture, "whats_new_not_offered"), []);
 
+    // Past the settling after the start, so that the place moves.
+    fixture.clock.now += SETTLE_SECONDS * 1000;
+
     const seconds = Math.floor(fixture.clock.now / 1000);
     const outcome = await fixture.call(client, "whats_new", {
       reader: "claude"
@@ -2461,5 +3160,1611 @@ test("A bridge tool named whats_new is never listed or called", async () => {
     assert.ok(
       !bridge.toolCalls().some(call => call.toolName === "whats_new")
     );
+  });
+});
+
+// -------------------------------------------------------- named links
+
+// The scope of the link "claude" of the account "friend-a".
+const LINK = "friend-a_claude";
+
+test("On a named link the reader left out is the link's name, and naming it is the same place", async () => {
+  const w = world();
+
+  w.state.archive = [message("A", T0 - 900)];
+
+  const first = await w.look({}, LINK);
+
+  assert.equal(first.structured?.reader, "claude");
+  assert.deepEqual(w.store.readers(LINK), ["claude"]);
+
+  w.state.archive.push(message("B", T0 + 600));
+  w.state.seconds = T0 + HOUR;
+
+  const named = await w.look({ reader: "Claude" }, LINK);
+
+  assert.equal(named.structured?.first_look, false);
+  assert.deepEqual(ids(named.structured), ["B"]);
+  assert.deepEqual(w.store.readers(LINK), ["claude"]);
+  // Nothing was written into the first link's scope.
+  assert.deepEqual(w.store.readers("friend-a"), []);
+});
+
+test("A new sub-reader starts at the link's own place, not at 24 hours ago", async () => {
+  const w = world();
+
+  w.state.archive = [message("A", T0 - 900)];
+  await w.look({}, LINK);
+
+  const own = w.place("claude", LINK)!;
+
+  w.state.seconds = T0 + 3 * 86400;
+  w.state.archive.push(message("B", T0 + HOUR));
+
+  const task = await w.look({ reader: "digest" }, LINK);
+
+  assert.equal(task.structured?.first_look, true);
+  assert.equal(task.structured?.since, iso(own.place));
+  assert.ok(ids(task.structured).includes("B"));
+  assert.match(
+    task.text,
+    /first look of this reader: from where the reader "claude" of this link stands/
+  );
+  assert.match(task.text, /Readers of the link "claude" with a place: claude, digest\./);
+
+  // The link's own place was not moved by it.
+  assert.deepEqual(w.place("claude", LINK), own);
+});
+
+test("A sub-reader of a link that has no place of its own covers 24 hours", async () => {
+  const w = world();
+  const task = await w.look({ reader: "digest" }, LINK);
+
+  assert.equal(task.structured?.since, iso(T0 - FIRST_LOOK_SECONDS));
+  assert.match(task.text, /first look: the last 24 hours/);
+  assert.match(task.text, /Readers of the link "claude" with a place: digest\./);
+});
+
+test("A named link has at most 4 readers: its own and 3 more", async () => {
+  assert.equal(MAX_LINK_READERS, 4);
+
+  const w = world();
+
+  // Three sub-readers before the link's own reader looked: the own
+  // place is still kept for it.
+  for (const reader of ["a", "b", "c"]) {
+    const made = await w.look({ reader }, LINK);
+
+    assert.equal(made.structured?.place_moved, true, reader);
+  }
+
+  const calls = w.state.calls.length;
+  const { value: refused, events } =
+    await captureLogs(() => w.look({ reader: "d" }, LINK));
+
+  assert.equal(refused.result.isError, true);
+  assert.match(refused.text, /already has 4 readers/);
+  assert.match(refused.text, /: claude, a, b, c\./);
+  assert.equal(w.state.calls.length, calls, "no bridge call");
+  assert.equal(events[0]?.reason, "too_many_readers");
+
+  const own = await w.look({}, LINK);
+
+  assert.equal(own.structured?.place_moved, true);
+  assert.equal(w.store.readers(LINK).length, 4);
+  assert.equal((await w.look({ reader: "d" }, LINK)).result.isError, true);
+
+  // A peek keeps no place; other links and the first link are not
+  // affected.
+  assert.notEqual(
+    (await w.look({ reader: "d", peek: true }, LINK)).result.isError, true
+  );
+  assert.notEqual(
+    (await w.look({ reader: "d" }, "friend-a_muse")).result.isError, true
+  );
+  assert.notEqual(
+    (await w.look({ reader: "d" })).result.isError, true
+  );
+});
+
+test("Sub-readers that come at once do not pass the limit of a link", async () => {
+  const w = world();
+
+  await w.look({ reader: "a" }, LINK);
+  await w.look({ reader: "b" }, LINK);
+  w.state.archive = [message("A", T0 - 900)];
+
+  let second: Awaited<ReturnType<typeof w.look>> | null = null;
+
+  w.state.duringRead = async () => {
+    second = await w.look({ reader: "d" }, LINK);
+  };
+
+  const first = await w.look({ reader: "c" }, LINK);
+
+  assert.equal(second!.structured?.place_moved, true);
+  assert.equal(first.structured?.place_moved, false);
+  assert.match(
+    first.text, /Your place was not kept: this link already has 4 readers/
+  );
+  assert.deepEqual(w.store.readers(LINK), ["a", "b", "d"]);
+});
+
+test("An idle sub-reader gives up its place; the link's own reader never does", async () => {
+  const w = world();
+
+  await w.look({}, LINK);
+
+  w.state.seconds = T0 + 86400;
+
+  for (const reader of ["a", "b", "c"]) {
+    await w.look({ reader }, LINK);
+  }
+
+  // The own reader is the only one that is idle long enough.
+  w.state.seconds = T0 + READER_IDLE_SECONDS + 1;
+
+  assert.equal((await w.look({ reader: "d" }, LINK)).result.isError, true);
+  assert.notEqual(w.place("claude", LINK), null);
+
+  w.state.seconds = T0 + 86400 + READER_IDLE_SECONDS + 1;
+
+  const taken = await w.look({ reader: "d" }, LINK);
+
+  assert.equal(taken.structured?.place_moved, true);
+  assert.match(taken.text, /had not looked for 30 days/);
+  assert.notEqual(w.place("claude", LINK), null);
+  assert.equal(w.store.readers(LINK).length, 4);
+});
+
+// The key of the first link and of two named links of an instance.
+function giveLinks(fixture: MultiAccountFixture, instance: InstanceName) {
+  const first = give(fixture, instance);
+  const keys = {
+    claude: randomBytes(32).toString("base64url"),
+    muse: randomBytes(32).toString("base64url")
+  };
+
+  fixture.links.set(instance, Object.entries(keys).map(([name, key]) =>
+    `${name} full ${createHash("sha256").update(key).digest("hex")} ` +
+    `${Math.floor(Date.now() / 1000)} ${SUBJECTS[instance]}\n`
+  ).join(""));
+
+  return { first, ...keys };
+}
+
+test("Through the Gateway: each link has its own place, and a reader name moves no other link's", async () => {
+  await withFixture(async fixture => {
+    const keys = giveLinks(fixture, "friend-a");
+    const claude = await fixture.connectPath(`/c/${keys.claude}/mcp`);
+    const muse = await fixture.connectPath(`/c/${keys.muse}/mcp`);
+    const first = await fixture.connectPath(`/c/${keys.first}/mcp`);
+
+    assert.match(
+      (await fixture.call(claude, "whats_new")).text,
+      /reader "claude".*first look: the last 24 hours/
+    );
+    assert.match(
+      (await fixture.call(muse, "whats_new")).text,
+      /reader "muse".*first look: the last 24 hours/
+    );
+    assert.match(
+      (await fixture.call(first, "whats_new")).text,
+      /reader "default".*first look: the last 24 hours/
+    );
+
+    // On the link claude the name "muse" is a place inside claude.
+    assert.match(
+      (await fixture.call(claude, "whats_new", { reader: "muse" })).text,
+      /reader "muse".*first look of this reader/
+    );
+
+    // A new sub-reader of muse still finds muse's own list only.
+    assert.match(
+      (await fixture.call(muse, "whats_new", { reader: "other" })).text,
+      /Readers of the link "muse" with a place: muse, other\./
+    );
+
+    for (const client of [claude, muse, first]) {
+      assert.doesNotMatch(
+        (await fixture.call(client, "whats_new")).text, /first look/
+      );
+    }
+  });
+});
+
+test("A state file of the version before loads without a word, and the first link keeps its places", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "whats-new-links-"));
+
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  const scope = `friend-a-${createHash("sha256")
+    .update(SUBJECTS["friend-a"]).digest("hex").slice(0, 12)}`;
+  const entry = { place: T0, previous: T0, at: T0, seen: [], times: [] };
+
+  writeFileSync(join(directory, STATE_FILE), JSON.stringify({
+    version: 1,
+    marks: { [scope]: { default: entry, claude: entry } }
+  }) + "\n");
+
+  const { value: store, lines } =
+    await captureLogs(async () => new FileWhatsNewStore(directory));
+
+  assert.deepEqual(lines, []);
+
+  await withFixture(async fixture => {
+    const keys = giveLinks(fixture, "friend-a");
+    const first = await fixture.connectPath(`/c/${keys.first}/mcp`);
+
+    for (const args of [{}, { reader: "claude" }]) {
+      assert.doesNotMatch(
+        (await fixture.call(first, "whats_new", args)).text, /first look/
+      );
+    }
+
+    assert.deepEqual(
+      sinces(fixture, "friend-a"), [iso(T0), iso(T0)]
+    );
+
+    const muse = await fixture.connectPath(`/c/${keys.muse}/mcp`);
+
+    await fixture.call(muse, "whats_new");
+  }, undefined, { whatsNewStore: store });
+
+  // The place of a named link stands under the account's scope and
+  // the link's name, in a form that this and the version before load.
+  const state = stored(directory) as
+    { version: number; marks: Record<string, unknown> };
+
+  assert.equal(state.version, 1);
+  assert.deepEqual(
+    Object.keys(state.marks).sort(), [scope, `${scope}_muse`]
+  );
+  assert.match(`${scope}_muse`, /^[a-z0-9][a-z0-9_-]{0,63}$/);
+
+  const again =
+    await captureLogs(async () => new FileWhatsNewStore(directory));
+
+  assert.deepEqual(again.lines, []);
+  assert.deepEqual(again.value.readers(`${scope}_muse`), ["muse"]);
+});
+
+test("A reader new on a named link starts where the same name stood on the first link", async () => {
+  const w = world();
+
+  w.state.archive = [message("A", T0 - 900)];
+  await w.look({ reader: "claude" });
+  await w.look({ reader: "digest" });
+
+  const before = w.place("claude")!;
+
+  w.state.seconds = T0 + 3 * 86400;
+  w.state.archive.push(message("B", T0 + HOUR));
+
+  const own = await w.look({}, LINK);
+
+  assert.equal(own.structured?.first_look, true);
+  assert.equal(own.structured?.since, iso(before.place));
+  assert.ok(ids(own.structured).includes("B"));
+  assert.match(
+    own.text,
+    /from where the reader "claude" of your first link stood/
+  );
+  // The first link's place is where it was.
+  assert.deepEqual(w.place("claude"), before);
+
+  // A sub-reader too. The link's own place is now later than the
+  // old reader's: the earlier one is taken, so nothing is missed.
+  const task = await w.look({ reader: "digest" }, LINK);
+
+  assert.equal(task.structured?.since, iso(w.place("digest")!.place));
+  assert.ok(w.place("claude", LINK)!.place > w.place("digest")!.place);
+  assert.match(task.text, /of your first link stood/);
+});
+
+test("The link's own place is taken when it is the earlier one", async () => {
+  const w = world();
+
+  await w.look({}, LINK);
+
+  const own = w.place("claude", LINK)!;
+
+  w.state.seconds = T0 + 86400;
+  w.state.archive = [message("A", T0 + 86000)];
+  await w.look({ reader: "digest" });
+
+  assert.ok(w.place("digest")!.place > own.place);
+
+  const task = await w.look({ reader: "digest" }, LINK);
+
+  assert.equal(task.structured?.since, iso(own.place));
+  assert.match(task.text, /of this link stands/);
+});
+
+test("Only the own account's first link is looked at, and the first link still starts at 24 hours", async () => {
+  const w = world();
+
+  await w.look({ reader: "claude" }, "friend-b");
+  w.state.seconds = T0 + 2 * 86400;
+
+  const link = await w.look({}, LINK);
+
+  assert.equal(link.structured?.since, iso(T0 + 86400));
+  assert.match(link.text, /first look: the last 24 hours/);
+
+  await w.look({ reader: "muse" }, LINK);
+
+  const first = await w.look({ reader: "muse" });
+
+  assert.equal(first.structured?.since, iso(T0 + 86400));
+  assert.match(first.text, /first look: the last 24 hours/);
+});
+
+// The tool as it was before named links (commit ed68bb2), word for
+// word, but for what it says about repeat (which now goes further
+// back) and about when a call moves the place (not while settling). The first link and the sign-in see exactly this: an assistant
+// there that passed its name goes on passing it, and keeps its place.
+const TOOL_WITHOUT_LINK = {
+  "name": "whats_new",
+  "title": "What's new",
+  "description": "Messages that arrived since you last called this tool, across all chats, for questions like \"anything new?\" or \"what did I miss?\". The server remembers where you stopped, so you give no time. Pass your own assistant name as reader (for example \"claude\"): each reader has its own place, so two assistants on the same account do not take each other's news. The first call of a reader covers the last 24 hours. A call moves your place unless peek is true or the answer says otherwise. If the answer of your last call did not reach you, call again with repeat true: it goes back over at least your last look that showed new messages (a peek never counts), and shows again what was shown, as far as one answer holds; the answer says how far back it went. No message is marked as read in WhatsApp. For a fixed time window use recent_messages.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "reader": {
+        "type": "string",
+        "description": "Your assistant name, the same in every call: 1 to 32 letters, digits, hyphens or underscores (default: \"default\")"
+      },
+      "peek": {
+        "type": "boolean",
+        "description": "true: look without moving your place (default false)"
+      },
+      "repeat": {
+        "type": "boolean",
+        "description": "true: go back over at least your last look that showed new messages (a peek never counts), for an answer that did not reach you, as far as one answer holds; the answer says how far back it went (default false)"
+      },
+      "include_from_me": {
+        "type": "boolean",
+        "description": "also return messages the user sent (default false)"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 500,
+        "description": "maximum messages in total (default 200)"
+      }
+    },
+    "additionalProperties": false
+  },
+  "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+  }
+};
+
+test("The first link and the sign-in see the tool word for word as before; a named link sees its own words", async () => {
+  await withFixture(async fixture => {
+    const keys = giveLinks(fixture, "friend-a");
+    const listed = async (client: Awaited<ReturnType<
+      MultiAccountFixture["connectPath"]
+    >>) => {
+      const tool = (await client.listTools()).tools
+        .find(entry => entry.name === "whats_new")!;
+
+      return {
+        title: tool.title,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+        annotations: tool.annotations
+      };
+    };
+    const { name: _name, ...before } = TOOL_WITHOUT_LINK;
+
+    // The same Gateway, one request after another: a named link in
+    // between changes nothing for the others.
+    const first = await fixture.connectPath(`/c/${keys.first}/mcp`);
+    const named = await fixture.connectPath(`/c/${keys.claude}/mcp`);
+    const signedIn =
+      await fixture.connect(await sign(SUBJECTS["friend-a"]));
+
+    assert.deepEqual(await listed(first), before);
+
+    const words = await listed(named);
+
+    assert.match(words.description!, /Leave reader out/);
+    assert.match(words.description!, /scheduled task/);
+    assert.doesNotMatch(words.description!, /your own assistant name/);
+    assert.match(
+      (words.inputSchema.properties!.reader as { description: string })
+        .description,
+      /^Leave out\. Only for a separate place that the user named/
+    );
+    assert.deepEqual(words.annotations, before.annotations);
+
+    assert.deepEqual(await listed(signedIn), before);
+    assert.deepEqual(await listed(first), before);
+  });
+});
+
+// The two sentences the settling of 2026-12-24 adds to answers.
+const FIRST_LOOK_WORDS =
+  "If WhatsApp was linked a short time ago, older chats may still be " +
+  "loading: recent_messages with a time finds them later.";
+const MORE_CAN_COME =
+  ": older messages can still arrive, and your next call shows what has " +
+  "arrived by then.";
+const SETTLING_WORDS =
+  "This server was started a short time ago" + MORE_CAN_COME;
+const NOT_CONNECTED_WORDS =
+  "An earlier look found WhatsApp not connected" + MORE_CAN_COME;
+const NOT_ASKED_WORDS =
+  "An earlier look could not get an answer from the WhatsApp bridge" +
+  MORE_CAN_COME;
+
+test("The answers of the first link are word for word as before", async () => {
+  const w = world();
+
+  w.state.archive = [message("A", T0 - 900)];
+
+  const first = await w.look({ reader: "claude" });
+
+  assert.equal(
+    first.result.content[0]!.type === "text" && first.result.content[0]!.text,
+    "New messages for reader \"claude\", from 2026-12-18T00:00:00Z to " +
+    "2026-12-19T00:00:00Z (first look: the last 24 hours). 1 message. " +
+    "Your place is now 2026-12-18T23:43:00Z. " + FIRST_LOOK_WORDS
+  );
+
+  w.state.seconds = T0 + HOUR;
+
+  const second = await w.look();
+
+  assert.equal(
+    second.result.content[0]!.type === "text" &&
+      second.result.content[0]!.text,
+    "New messages for reader \"default\", from 2026-12-18T01:00:00Z to " +
+    "2026-12-19T01:00:00Z (first look: the last 24 hours). 1 message. " +
+    "Your place is now 2026-12-18T23:43:00Z. " + FIRST_LOOK_WORDS
+  );
+
+  for (let i = 0; i < MAX_READERS - 2; i++) {
+    await w.look({ reader: `agent-${i}` });
+  }
+
+  const refused = await w.look({ reader: "one-more" });
+
+  assert.equal(
+    refused.text,
+    "This account already has 16 readers. Use one of them: agent-0, " +
+    "agent-1, agent-10, agent-11, agent-12, agent-13, agent-2, agent-3, " +
+    "agent-4, agent-5, agent-6, agent-7, agent-8, agent-9, claude, default."
+  );
+});
+
+// ------------------------------- a reader of a link that comes back
+
+const GIVEN_UP = /had not looked for more than 30 days and its place was given up/;
+
+// The link's own reader and three more; "digest" then stays away until
+// "newcomer" takes its place.
+async function evicted(store: WhatsNewStore = new MemoryWhatsNewStore()) {
+  const w = world(store);
+
+  await w.look({}, LINK);
+  await w.look({ reader: "digest" }, LINK);
+  w.state.seconds = T0 + 86400;
+
+  for (const reader of ["b", "c"]) await w.look({ reader }, LINK);
+
+  w.state.seconds = T0 + READER_IDLE_SECONDS + 1;
+
+  const newcomer = await w.look({ reader: "newcomer" }, LINK);
+
+  assert.match(newcomer.text, /The reader "digest" had not looked for 30 days/);
+  assert.equal(w.place("digest", LINK), null);
+
+  // The link's own reader looks on; later another place is free.
+  w.state.archive = [message("M", T0 + 40 * 86400)];
+  w.state.seconds = T0 + 40 * 86400 + 60;
+  await w.look({}, LINK);
+
+  return w;
+}
+
+test("A reader of a link that comes back is told that its place was given up", async () => {
+  const w = await evicted();
+  const peek = await w.look({ reader: "digest", peek: true }, LINK);
+
+  assert.match(peek.text, GIVEN_UP);
+
+  const back = await w.look({ reader: "digest" }, LINK);
+  const own = w.place("claude", LINK)!;
+
+  assert.match(back.text, GIVEN_UP);
+  assert.match(back.text, /from where the reader "claude" of this link stands/);
+  assert.match(back.text, /messages in between are not shown here/);
+  assert.match(back.text, /recent_messages/);
+  assert.ok(own.place > T0 + 39 * 86400);
+  assert.equal(back.structured?.since, iso(own.place));
+
+  // Said once: it has a place again.
+  assert.doesNotMatch(
+    (await w.look({ reader: "digest" }, LINK)).text, GIVEN_UP
+  );
+});
+
+test("A new reader of a link, and a reader of the first link that comes back, are not told that", async () => {
+  const w = await evicted();
+
+  assert.doesNotMatch(
+    (await w.look({ reader: "fresh" }, "friend-a_muse")).text, GIVEN_UP
+  );
+
+  const first = world();
+
+  await first.look({ reader: "agent-0" });
+  first.state.seconds = T0 + 86400;
+
+  for (let i = 1; i < MAX_READERS; i++) {
+    await first.look({ reader: `agent-${i}` });
+  }
+
+  first.state.seconds = T0 + READER_IDLE_SECONDS + 1;
+  await first.look({ reader: "newcomer" });
+  first.state.seconds = T0 + 40 * 86400;
+
+  assert.doesNotMatch(
+    (await first.look({ reader: "agent-0" })).text, GIVEN_UP
+  );
+});
+
+test("That a place was given up is kept over a restart, in a file of version 1", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "whats-new-given-up-"));
+
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  await evicted(new FileWhatsNewStore(directory));
+
+  const state = stored(directory) as Record<string, unknown>;
+
+  assert.equal(state.version, 1);
+  assert.deepEqual(state.givenUp, { [LINK]: ["digest"] });
+
+  const { value: store, lines } =
+    await captureLogs(async () => new FileWhatsNewStore(directory));
+
+  assert.deepEqual(lines, []);
+
+  const w = world(store);
+
+  w.state.seconds = T0 + 41 * 86400;
+
+  assert.match((await w.look({ reader: "digest" }, LINK)).text, GIVEN_UP);
+  // "digest" has a place again. It took the place of "b", which was
+  // idle: that one is noted now.
+  assert.deepEqual(
+    (stored(directory) as Record<string, unknown>).givenUp, { [LINK]: ["b"] }
+  );
+});
+
+test("The list of a link's readers holds those that have a place", async () => {
+  const w = world();
+  const peek = await w.look({ reader: "peeky", peek: true }, LINK);
+
+  assert.match(peek.text, /No reader of the link "claude" has a place yet\./);
+  assert.doesNotMatch(peek.text, /Readers of the link/);
+
+  await w.look({ reader: "x" }, LINK);
+
+  const second = await w.look({ reader: "peeky", peek: true }, LINK);
+
+  assert.match(second.text, /Readers of the link "claude" with a place: x\./);
+});
+
+// ------------------------------------------- where a reader starts
+
+test("The first link's reader of the same name is followed only until the link has a place", async () => {
+  const w = world();
+
+  await w.look({ reader: "claude" });
+  w.state.seconds = T0 + 3 * 86400;
+
+  await w.look({}, LINK);
+  assert.equal(w.asked().at(-1), iso(w.place("claude")!.place));
+
+  w.state.archive = [message("A", T0 + 2 * 86400)];
+  await w.look({}, LINK);
+
+  const own = w.place("claude", LINK)!;
+
+  assert.ok(own.place > w.place("claude")!.place);
+
+  for (const move of [false, true]) {
+    if (move) {
+      w.state.archive.push(message("B", T0 + 5 * 86400));
+      w.state.seconds = T0 + 6 * 86400;
+      await w.look({ reader: "claude" });
+    }
+
+    const since = w.place("claude", LINK)!.place;
+
+    await w.look({}, LINK);
+    assert.equal(w.asked().at(-1), iso(since), `moved: ${move}`);
+  }
+});
+
+test("A new reader of the first link starts 24 hours back, whatever the others have", async () => {
+  const w = world();
+
+  w.state.archive = [message("A", T0 - 900)];
+  await w.look();
+  await w.look({ reader: "claude" });
+  w.state.seconds = T0 + 10 * 86400;
+
+  const fresh = await w.look({ reader: "kim" });
+
+  assert.equal(fresh.structured?.since, iso(T0 + 9 * 86400));
+});
+
+// ------------------------- repeat goes two answers back ("before")
+
+const DAY = 86400;
+
+// What the answer of a repeat says it did: it started at "before", or
+// (with none) at "previous".
+const REPEAT_FURTHER =
+  "(a repeat: it covers your last look that showed new messages and at " +
+  "least one look before it).";
+const REPEAT_ONE =
+  "(a repeat: it covers your last look that showed new messages, but " +
+  "maybe none before it: recent_messages with a time has anything " +
+  "older).";
+
+// Three looks of one reader, each with one new message: the first at
+// T0 (from 24 hours before), then one an hour, then two hours later.
+async function threeLooks(store?: WhatsNewStore, scope = "friend-a",
+  args: Record<string, unknown> = {}) {
+  const w = world(store);
+  const starts: number[] = [];
+
+  for (const [index, id] of ["a", "b", "c"].entries()) {
+    w.state.seconds = T0 + index * HOUR;
+    w.state.archive.push(message(id, w.state.seconds - 10));
+
+    const looked = await w.look(args, scope);
+
+    assert.deepEqual(ids(looked.structured), [id]);
+    starts.push(Date.parse(String(looked.structured?.since)) / 1000);
+  }
+
+  w.state.seconds = T0 + 3 * HOUR;
+
+  return { ...w, starts };
+}
+
+test("A retry that shows new messages does not put repeat past the lost answer", async () => {
+  const w = await lostAnswer();
+
+  w.state.archive.push(message("d", T0 + 30));
+  assert.deepEqual(ids((await w.look()).structured), ["d"]);
+
+  assert.deepEqual(
+    ids((await w.look({ repeat: true })).structured),
+    ["a", "b", "c", "d"]
+  );
+});
+
+test("before: what each kind of look does to previous and before", async () => {
+  const w = world();
+
+  // A first look: no before.
+  w.state.archive = [message("a", T0 - 10)];
+  await w.look();
+  assert.equal(w.place()?.previous, T0 - FIRST_LOOK_SECONDS);
+  assert.equal(w.place()?.before, undefined);
+
+  // New messages: previous is where this look started, before is what
+  // previous was.
+  w.state.seconds = T0 + HOUR;
+  w.state.archive.push(message("b", T0 + HOUR - 10));
+  await w.look();
+  assert.equal(w.place()?.previous, T0 - 10 - OVERLAP_SECONDS);
+  assert.equal(w.place()?.before, T0 - FIRST_LOOK_SECONDS);
+
+  const kept = w.place()!;
+
+  // Nothing new, also a day later: both kept.
+  w.state.seconds = T0 + DAY + HOUR;
+  await w.look();
+  assert.equal(w.place()?.previous, kept.previous);
+  assert.equal(w.place()?.before, kept.before);
+
+  // A repeat, with something new in it: both kept.
+  w.state.archive.push(message("c", w.state.seconds - 10));
+
+  const again = await w.look({ repeat: true });
+
+  assert.equal(again.structured?.since, iso(kept.before!));
+  assert.equal(w.place()?.previous, kept.previous);
+  assert.equal(w.place()?.before, kept.before);
+
+  // A peek and a cancelled look write nothing.
+  const written = w.place();
+
+  w.state.seconds += HOUR;
+  w.state.archive.push(message("d", w.state.seconds - 10));
+
+  for (const [args, cancelled] of [
+    [{ peek: true }, false],
+    [{ peek: true, repeat: true }, false],
+    [{}, true],
+    [{ repeat: true }, true]
+  ] as const) {
+    w.state.cancelled = cancelled;
+    await w.look(args);
+    w.state.cancelled = false;
+    assert.deepEqual(w.place(), written);
+  }
+
+  // The next plain look with something new moves both on by one.
+  await w.look();
+  assert.equal(w.place()?.before, written!.previous);
+  assert.ok(w.place()!.previous > written!.previous);
+});
+
+test("repeat starts two answers back, and asked twice starts there twice", async () => {
+  const w = await threeLooks();
+
+  for (const time of [1, 2]) {
+    const again = await w.look({ repeat: true });
+
+    assert.equal(again.structured?.since, iso(w.starts[1]!), String(time));
+    assert.deepEqual(ids(again.structured), ["a", "b", "c"], String(time));
+    assert.ok(again.text.includes(REPEAT_FURTHER), String(time));
+  }
+});
+
+test("A lost answer, an empty retry, repeat: one answer further back", async () => {
+  const w = await threeLooks();
+
+  assert.deepEqual(ids((await w.look()).structured), []);
+
+  const again = await w.look({ repeat: true });
+
+  // Before the change it started at the last answer; now at the one
+  // before: all of that, and more.
+  assert.equal(again.structured?.since, iso(w.starts[1]!));
+  // "a" is in the 120 seconds before that start.
+  assert.deepEqual(ids(again.structured), ["a", "b", "c"]);
+});
+
+test("Two looks with the same start leave before where it was", async () => {
+  const w = world();
+
+  // The place stands 120 seconds before a: b and c are within that
+  // margin, so the looks that show them start at the same place.
+  w.state.archive = [message("a", T0 - 10)];
+  await w.look();
+
+  for (const [index, id] of ["b", "c"].entries()) {
+    w.state.seconds = T0 + index + 1;
+    w.state.archive.push(message(id, T0 - 100 + index));
+    assert.deepEqual(ids((await w.look()).structured), [id]);
+    assert.equal(w.place()?.previous, T0 - 10 - OVERLAP_SECONDS);
+    assert.equal(w.place()?.before, T0 - FIRST_LOOK_SECONDS);
+  }
+
+  assert.deepEqual(
+    ids((await w.look({ repeat: true })).structured), ["a", "b", "c"]
+  );
+});
+
+test("A look that ends after two quicker ones leaves before no later than previous", async () => {
+  const w = world();
+
+  w.state.archive = [message("a", T0 - 900)];
+  await w.look();
+  w.state.seconds = T0 + HOUR;
+
+  // While the slow look waits, two looks of the same reader end.
+  w.state.duringRead = async () => {
+    for (const [id, at] of [["b", 2000], ["c", 3000]] as const) {
+      w.state.archive.push(message(id, T0 + at));
+      await w.look();
+    }
+  };
+  // The slow look shows something: what it asked for was read before.
+  w.state.archive.push(message("x", T0 + 100));
+  await w.look();
+
+  const place = w.place()!;
+
+  // "before" was where the slow look started: not earlier, so dropped.
+  assert.equal(place.before, undefined);
+});
+
+test("A state file without before loads, repeats as before and gets one", async t => {
+  const directory = temporaryDirectory();
+
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  writeFileSync(join(directory, STATE_FILE), JSON.stringify({
+    version: 1,
+    marks: { "friend-a": { default: {
+      place: T0 - 100, previous: T0 - 500, at: T0 - 50, seen: [], times: []
+    } } }
+  }) + "\n");
+
+  const { value: store, lines } =
+    await captureLogs(async () => new FileWhatsNewStore(directory));
+
+  assert.deepEqual(lines, []);
+
+  const w = world(store);
+  const again = await w.look({ repeat: true });
+
+  assert.equal(again.structured?.since, iso(T0 - 500));
+  assert.ok(again.text.includes(REPEAT_ONE));
+  assert.ok(!again.text.includes(REPEAT_FURTHER));
+
+  w.state.seconds = T0 + HOUR;
+  w.state.archive = [message("n", T0 + HOUR - 10)];
+  await w.look();
+
+  const state = stored(directory) as {
+    version: number;
+    marks: Record<string, Record<string, Place>>;
+  };
+
+  assert.equal(state.version, 1);
+  assert.equal(state.marks["friend-a"]!.default!.before, T0 - 500);
+  assert.equal(
+    new FileWhatsNewStore(directory).get("friend-a", "default")?.before,
+    T0 - 500
+  );
+  assert.ok((await w.look({ repeat: true })).text.includes(REPEAT_FURTHER));
+});
+
+test("A before that is not a time, or later than previous, is not used and loses no place", async t => {
+  const directory = temporaryDirectory();
+
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  const entry = { place: 100, previous: 50, at: 110, seen: [] };
+
+  writeFileSync(join(directory, STATE_FILE), JSON.stringify({
+    version: 1,
+    marks: { "friend-a": {
+      text: { ...entry, before: "soon" },
+      later: { ...entry, before: 60 },
+      equal: { ...entry, before: 50 },
+      good: { ...entry, before: 40 }
+    } }
+  }) + "\n");
+
+  const { value: store, lines } =
+    await captureLogs(async () => new FileWhatsNewStore(directory));
+
+  assert.deepEqual(lines, []);
+  assert.deepEqual(store.get("friend-a", "text"), entry);
+  assert.deepEqual(store.get("friend-a", "later"), entry);
+  assert.deepEqual(store.get("friend-a", "equal"), entry);
+  assert.ok((await world(store).look({ reader: "equal", repeat: true }))
+    .text.includes(REPEAT_ONE));
+  assert.deepEqual(store.get("friend-a", "good"), { ...entry, before: 40 });
+});
+
+test("repeat goes two answers back on a named link and its sub-readers too", async () => {
+  for (const args of [{}, { reader: "digest" }]) {
+    const w = await threeLooks(undefined, LINK, args);
+    const again = await w.look({ ...args, repeat: true }, LINK);
+
+    assert.equal(again.structured?.since, iso(w.starts[1]!));
+    assert.deepEqual(ids(again.structured), ["a", "b", "c"]);
+  }
+
+  for (const words of [
+    /goes back over at least your last look that showed new messages/,
+    /unless peek is true or the answer says otherwise/
+  ]) {
+    assert.match(WHATS_NEW_LINK_TOOL.description, words);
+  }
+});
+
+// ---------------------------------------------- settling after trouble
+
+function said(looked: { result: ToolResult }): string {
+  const first = looked.result.content[0]!;
+
+  return first.type === "text" ? first.text : "";
+}
+
+// Past the 10 minutes after the start.
+const CALM = T0 + SETTLE_SECONDS;
+
+test("While settling, a message that arrives late with an old stamp is shown by the next look", async () => {
+  const w = world(undefined, true);
+
+  // After a sleep the bridge gets the newest message first.
+  w.state.archive = [message("NEWEST", T0 - 10)];
+  assert.deepEqual(ids((await w.look()).structured), ["NEWEST"]);
+
+  w.state.archive.push(message("LATE", T0 - HOUR));
+  w.state.seconds = T0 + 60;
+
+  const next = await w.look();
+
+  assert.deepEqual(ids(next.structured), ["LATE"]);
+  assert.equal(w.place()?.place, T0 - FIRST_LOOK_SECONDS);
+
+  // Nothing twice.
+  w.state.seconds = T0 + 120;
+  assert.deepEqual(ids((await w.look()).structured), []);
+});
+
+test("While settling the place is held, and the answer says so in words and as a field", async () => {
+  const w = world(undefined, true);
+
+  w.state.seconds = CALM;
+  await w.look();
+  w.restart();
+  w.state.archive = [message("A", CALM + 50)];
+  w.state.seconds = CALM + 60;
+
+  const held = w.place()!.place;
+  const { value: looked, events } = await captureLogs(() => w.look());
+
+  assert.equal(looked.structured?.settling, true);
+  assert.equal(looked.structured?.place_moved, false);
+  assert.equal(looked.structured?.place, iso(held));
+  assert.equal(w.place()?.place, held);
+  assert.deepEqual(w.place()?.seen, [hash("A")]);
+  assert.equal(events[0]?.settling, true);
+  assert.equal(events[0]?.placeMoved, false);
+  assert.equal(
+    said(looked),
+    `New messages for reader "default", from ${iso(held)} to ` +
+    `${iso(CALM + 60)}. 1 message. ${SETTLING_WORDS} Your place stays ` +
+    `at ${iso(held)} for now: what you were shown is left out next time.`
+  );
+});
+
+test("Not settling: no field, no sentence, the place moves", async () => {
+  const w = world(undefined, true);
+
+  w.state.seconds = CALM;
+  w.state.archive = [message("A", CALM - 10)];
+
+  const { value: looked, events } = await captureLogs(() => w.look());
+
+  assert.ok(!("settling" in looked.structured!));
+  assert.ok(!("settling" in events[0]!));
+  assert.equal(looked.structured?.place_moved, true);
+  assert.equal(w.place()?.place, CALM - 10 - OVERLAP_SECONDS);
+  assert.ok(!said(looked).includes(MORE_CAN_COME));
+});
+
+test("The first look after settling moves the place, shows nothing twice and what came late", async () => {
+  const w = world(undefined, true);
+
+  w.state.archive = [message("A", T0 - 10)];
+  await w.look();
+  w.state.seconds = T0 + SETTLE_SECONDS - 1;
+  w.state.archive.push(message("B", T0 + 300));
+  assert.equal((await w.look()).structured?.settling, true);
+
+  w.state.archive.push(message("LATE", T0 - HOUR));
+  w.state.seconds = T0 + SETTLE_SECONDS;
+
+  const after = await w.look();
+
+  assert.ok(!("settling" in after.structured!));
+  assert.equal(after.structured?.place_moved, true);
+  assert.deepEqual(ids(after.structured), ["LATE"]);
+  assert.equal(w.place()?.place, T0 + 300 - OVERLAP_SECONDS);
+
+  w.state.seconds += 60;
+  assert.deepEqual(ids((await w.look()).structured), []);
+});
+
+test("After trouble, the first good look starts 10 minutes of its own", async () => {
+  const failures: [string, (state: ReturnType<typeof world>["state"]) => void][] = [
+    ["not connected", state => {
+      state.status = text({ connected: false, logged_in: true });
+    }],
+    ["not logged in", state => {
+      state.status = text({ connected: true, logged_in: false });
+    }],
+    ["status refused", state => {
+      state.status = { isError: true, content: [] };
+    }],
+    ["status unreadable", state => { state.status = text({}); }],
+    ["bridge error", state => {
+      state.recent = { isError: true, content: [] };
+    }],
+    ["bridge call failed", state => { state.recent = new Error("down"); }]
+  ];
+
+  for (const [label, fail] of failures) {
+    const w = world(undefined, true);
+    const good = w.state.status;
+
+    w.state.seconds = CALM;
+    assert.ok(!("settling" in (await w.look()).structured!), label);
+
+    w.state.seconds = CALM + HOUR;
+    fail(w.state);
+    await captureLogs(async () => w.look().catch(() => null));
+    w.state.status = good;
+    w.state.recent = null;
+
+    // Long after the trouble was seen: the 10 minutes start here.
+    const back = CALM + 3 * HOUR;
+
+    for (const [after, held] of [
+      [0, true], [SETTLE_SECONDS - 1, true], [SETTLE_SECONDS, false]
+    ] as const) {
+      w.state.seconds = back + after;
+      assert.equal(
+        (await w.look()).structured?.settling === true, held,
+        `${label}: ${after}`
+      );
+    }
+  }
+});
+
+test("A look in a long outage, the next one much later: the late message is not passed", async () => {
+  const w = world(undefined, true);
+  const good = w.state.status;
+
+  w.state.seconds = CALM;
+  await w.look();
+
+  const held = w.place()!.place;
+
+  w.state.status = text({ connected: false, logged_in: true });
+  w.state.seconds = CALM + 60;
+  await captureLogs(() => w.look());
+
+  // Back, and the newest of the backlog is there first.
+  w.state.status = good;
+  w.state.seconds = CALM + 5 * HOUR;
+  w.state.archive = [message("NEWEST", w.state.seconds - 10)];
+  assert.deepEqual(ids((await w.look()).structured), ["NEWEST"]);
+  assert.equal(w.place()?.place, held);
+
+  w.state.archive.push(message("LATE", CALM + HOUR));
+  w.state.seconds += 60;
+  assert.deepEqual(ids((await w.look()).structured), ["LATE"]);
+});
+
+test("Trouble seen again while settling: the next good look starts 10 minutes anew", async () => {
+  const w = world(undefined, true);
+  const good = w.state.status;
+  const trouble = async (at: number) => {
+    w.state.seconds = at;
+    w.state.status = text({ connected: false, logged_in: true });
+    await captureLogs(() => w.look());
+    w.state.status = good;
+  };
+  const heldAt = async (at: number) => {
+    w.state.seconds = at;
+
+    return (await w.look()).structured?.settling === true;
+  };
+
+  await trouble(CALM);
+  assert.equal(await heldAt(CALM + 100), true);
+  await trouble(CALM + 200);
+  assert.equal(await heldAt(CALM + 400), true);
+  assert.equal(await heldAt(CALM + 400 + SETTLE_SECONDS - 1), true);
+  assert.equal(await heldAt(CALM + 400 + SETTLE_SECONDS), false);
+});
+
+test("A peek or a cancelled look that found the bridge working starts the 10 minutes", async () => {
+  for (const kind of ["peek", "cancelled"]) {
+    const w = world(undefined, true);
+    const good = w.state.status;
+
+    w.state.seconds = CALM;
+    await w.look();
+    w.state.status = text({ connected: false, logged_in: true });
+    await captureLogs(() => w.look());
+    w.state.status = good;
+
+    const before = w.place();
+
+    w.state.seconds = CALM + HOUR;
+    w.state.cancelled = kind === "cancelled";
+    w.state.archive = [message("A", w.state.seconds - 10)];
+    await w.look({ peek: kind === "peek" });
+    w.state.cancelled = false;
+    assert.deepEqual(w.place(), before, kind);
+
+    w.state.seconds = CALM + HOUR + SETTLE_SECONDS;
+    assert.ok(!("settling" in (await w.look()).structured!), kind);
+  }
+});
+
+test("A look that got no usable answer does not end the trouble", async () => {
+  const failures: [string, (state: ReturnType<typeof world>["state"]) => void][] = [
+    ["answer unreadable", state => { state.recent = text({}); }],
+    ["invalid arguments", () => {}]
+  ];
+
+  for (const [label, fail] of failures) {
+    const w = world(undefined, true);
+    const good = w.state.status;
+
+    w.state.seconds = CALM;
+    await w.look();
+    w.state.status = text({ connected: false, logged_in: true });
+    await captureLogs(() => w.look());
+    w.state.status = good;
+
+    w.state.seconds = CALM + HOUR;
+    fail(w.state);
+    await captureLogs(
+      () => w.look(label === "invalid arguments" ? { limit: 0 } : {})
+    );
+    w.state.recent = null;
+
+    w.state.seconds = CALM + 2 * HOUR;
+    assert.equal((await w.look()).structured?.settling, true, label);
+  }
+});
+
+test("A start is not trouble: a first look long after it does not settle", async () => {
+  const w = world(undefined, true);
+
+  w.state.seconds = T0 + HOUR;
+  assert.ok(!("settling" in (await w.look()).structured!));
+});
+
+test("The mark of trouble is in memory only: a start has its own 10 minutes", async () => {
+  const w = world(undefined, true);
+  const good = w.state.status;
+
+  w.state.seconds = CALM;
+  w.state.status = text({ connected: false, logged_in: true });
+  await captureLogs(() => w.look());
+  w.state.status = good;
+  w.restart();
+
+  w.state.seconds = CALM + SETTLE_SECONDS;
+  assert.ok(!("settling" in (await w.look()).structured!));
+});
+
+test("Trouble while a look reads holds its place; a look begun while settling holds too", async () => {
+  const w = world(undefined, true);
+
+  w.state.seconds = CALM;
+  await w.look();
+  w.state.seconds = CALM + HOUR;
+  w.state.archive = [message("A", CALM + HOUR - 10)];
+
+  const held = w.place()!.place;
+
+  w.state.duringRead = async () => {
+    const good = w.state.status;
+
+    w.state.status = text({ connected: false, logged_in: true });
+    await w.look();
+    w.state.status = good;
+  };
+  assert.equal((await w.look()).structured?.settling, true);
+  assert.equal(w.place()?.place, held);
+
+  // The look that was reading had asked before the trouble: it did
+  // not end it. The next good look starts the 10 minutes.
+  w.state.seconds = CALM + 2 * HOUR;
+  assert.equal((await w.look()).structured?.settling, true);
+
+  // Begun inside the 10 minutes, ended after them: what it read was
+  // read while settling.
+  w.state.seconds = CALM + 2 * HOUR + SETTLE_SECONDS - 1;
+  w.state.readTakes = 5;
+  w.state.archive.push(message("B", w.state.seconds));
+  assert.equal((await w.look()).structured?.settling, true);
+  assert.equal(w.place()?.place, held);
+});
+
+test("Each instance settles by itself", async () => {
+  const w = world(undefined, true);
+  const good = w.state.status;
+
+  w.state.seconds = CALM;
+  w.state.status = text({ connected: false, logged_in: true });
+  await captureLogs(() => w.look({}, "friend-b"));
+  w.state.status = good;
+
+  // A good look of one instance does not end the trouble of another.
+  assert.ok(!("settling" in (await w.look()).structured!));
+  w.state.seconds = CALM + HOUR;
+  assert.equal((await w.look({}, "friend-b")).structured?.settling, true);
+  assert.ok(!("settling" in (await w.look()).structured!));
+});
+
+test("The clock of the host, set back or forward, moves no end of the settling", async () => {
+  for (const jump of [-86400, -3600, 3600, 86400]) {
+    const w = world(undefined, true);
+    const set = (by: number) => {
+      w.state.seconds += by;
+      w.state.jumped += by;
+    };
+
+    await w.look();
+    w.state.seconds = T0 + 100;
+    set(jump);
+    assert.equal((await w.look()).structured?.settling, true, `${jump}`);
+    set(-jump);
+    assert.equal((await w.look()).structured?.settling, true, `${jump}`);
+
+    // It ends when 10 minutes have gone by, whatever the clock says.
+    set(jump);
+    w.state.seconds += SETTLE_SECONDS - 101;
+    assert.equal((await w.look()).structured?.settling, true, `${jump}`);
+    w.state.seconds += 1;
+    assert.ok(!("settling" in (await w.look()).structured!), `${jump}`);
+  }
+});
+
+test("Restarts every few minutes hold the place, show each message once, and end", async () => {
+  const w = world(undefined, true);
+  const shown: string[] = [];
+
+  await w.look();
+
+  for (let round = 1; round <= 12; round++) {
+    w.state.seconds = T0 + round * 300;
+    w.restart();
+    w.state.archive.push(message(`m${round}`, w.state.seconds - 10));
+    shown.push(...ids((await w.look()).structured));
+    assert.equal(w.place()?.place, T0 - FIRST_LOOK_SECONDS);
+  }
+
+  assert.deepEqual(shown.sort(), w.state.archive.map(m => m.id).sort());
+
+  w.state.seconds += SETTLE_SECONDS;
+  assert.deepEqual(ids((await w.look()).structured), []);
+  assert.equal(w.place()?.place, T0 + 12 * 300 - 10 - OVERLAP_SECONDS);
+});
+
+test("Lost answers while settling come back with repeat, also after the end", async () => {
+  const w = world(undefined, true);
+
+  w.state.seconds = CALM;
+  w.state.archive = [message("a", CALM - 10)];
+  await w.look();
+  w.restart();
+
+  for (const [index, id] of ["b", "c", "d"].entries()) {
+    w.state.seconds = CALM + 100 * (index + 1);
+    w.state.archive.push(message(id, w.state.seconds - 10));
+    assert.deepEqual(ids((await w.look()).structured), [id]);
+  }
+
+  // Three answers from one start: previous moved there once.
+  assert.equal(w.place()?.previous, CALM - 10 - OVERLAP_SECONDS);
+  assert.equal(w.place()?.before, CALM - FIRST_LOOK_SECONDS);
+
+  const again = await w.look({ repeat: true });
+
+  assert.deepEqual(ids(again.structured), ["a", "b", "c", "d"]);
+  // Held places: b, c and d started where one look did.
+  assert.ok(again.text.includes(REPEAT_FURTHER));
+  assert.equal(again.structured?.settling, true);
+  assert.equal(again.structured?.place_moved, false);
+  assert.equal(w.place()?.place, CALM - 10 - OVERLAP_SECONDS);
+
+  // The look that ends the settling shows e; repeat still reaches all.
+  w.state.seconds = CALM + 100 + SETTLE_SECONDS;
+  w.state.archive.push(message("e", w.state.seconds - 10));
+  assert.deepEqual(ids((await w.look()).structured), ["e"]);
+  assert.deepEqual(
+    ids((await w.look({ repeat: true })).structured),
+    ["a", "b", "c", "d", "e"]
+  );
+});
+
+test("A peek while settling writes nothing and says both things", async () => {
+  const w = world(undefined, true);
+
+  w.state.seconds = CALM;
+  await w.look();
+  w.restart();
+  w.state.archive = [message("A", CALM)];
+  w.state.seconds = CALM + 60;
+
+  const before = w.place();
+  const peeked = await w.look({ peek: true });
+
+  assert.deepEqual(w.place(), before);
+  assert.equal(peeked.structured?.settling, true);
+  assert.ok(said(peeked).includes(SETTLING_WORDS));
+  assert.match(said(peeked), /Your place was not moved \(peek\)\./);
+});
+
+test("The limit and the older call while settling: what was left out comes next", async () => {
+  const w = world(undefined, true);
+
+  w.state.archive = [
+    message("a", T0 - 30), message("b", T0 - 20), message("c", T0 - 10)
+  ];
+
+  const first = await w.look({ limit: 1 });
+
+  assert.deepEqual(ids(first.structured), ["c"]);
+  assert.equal(first.structured?.truncated, true);
+  assert.deepEqual(first.structured?.older, {
+    since: iso(T0 - FIRST_LOOK_SECONDS),
+    until: iso(T0 - 9),
+    limit: MAX_LIMIT
+  });
+
+  w.state.seconds = T0 + 60;
+  assert.deepEqual(ids((await w.look()).structured), ["a", "b"]);
+});
+
+test("Held past the bridge's 500 and 1000 hashes: every answer with more says truncated", async () => {
+  const w = world(undefined, true);
+  const have = new Set<string>();
+  let silent = 0;
+
+  await w.look();
+
+  for (let round = 0; round < 5; round++) {
+    w.state.seconds = T0 + 100 * (round + 1);
+    w.restart();
+
+    for (let n = 0; n < 250; n++) {
+      w.state.archive.push(
+        message(`r${round}-${n}`, w.state.seconds - 250 + n)
+      );
+    }
+
+    const looked = await w.look({ limit: MAX_LIMIT });
+
+    for (const id of ids(looked.structured)) have.add(id);
+
+    const older = looked.structured?.older;
+
+    if (w.state.archive.length > MAX_LIMIT && older === null) silent++;
+  }
+
+  assert.equal(silent, 0);
+  assert.ok(w.place()!.seen.length <= 1000);
+  assert.equal(w.place()?.place, T0 - FIRST_LOOK_SECONDS);
+  // Every new message was in an answer.
+  assert.equal(have.size, w.state.archive.length);
+
+  // A message with an old stamp among more than 500 is not in the
+  // answer, and the answer says truncated and names the call.
+  w.state.archive.push(message("OLD-LATE", T0 - HOUR));
+
+  const looked = await w.look();
+
+  assert.equal(looked.structured?.truncated, true);
+  assert.ok(follow(
+    w.state.archive, looked.structured, said(looked)
+  ).includes("OLD-LATE"));
+});
+
+test("Every first look carries the sentence about a fresh link, and no other look", async () => {
+  const w = world();
+
+  for (const [args, scope, first] of [
+    [{ peek: true }, "friend-a", true],
+    [{}, "friend-a", true],
+    [{}, "friend-a", false],
+    [{ repeat: true }, "friend-a", false],
+    [{}, LINK, true],
+    [{}, LINK, false],
+    [{ reader: "task" }, LINK, true]
+  ] as const) {
+    assert.equal(
+      said(await w.look(args, scope)).includes(FIRST_LOOK_WORDS), first
+    );
+  }
+});
+
+test("Through the Gateway: a start holds places for 10 minutes, then they move", async () => {
+  await withFixture(async fixture => {
+    const key = give(fixture, "friend-a");
+    const client = await fixture.connectPath(`/c/${key}/mcp`);
+    const bridge = fixture.network.bridges["friend-a"];
+
+    const first = await fixture.call(client, "whats_new");
+
+    assert.ok(first.text.includes(SETTLING_WORDS));
+    assert.ok(first.text.includes(FIRST_LOOK_WORDS));
+
+    fixture.clock.now += SETTLE_SECONDS * 1000;
+    assert.ok(
+      !(await fixture.call(client, "whats_new")).text.includes(SETTLING_WORDS)
+    );
+
+    bridge.mode = "down";
+    await fixture.call(client, "whats_new");
+    bridge.mode = "ok";
+
+    assert.ok(
+      (await fixture.call(client, "whats_new")).text.includes(NOT_ASKED_WORDS)
+    );
+  });
+});
+
+// ------------------------------------- what the answer says, by cause
+
+test("The settling is 10 minutes", () => {
+  assert.equal(SETTLE_SECONDS, 600);
+});
+
+test("The answer says why the place is held", async () => {
+  type State = ReturnType<typeof world>["state"];
+  const cases: [string, (state: State) => void, string][] = [
+    ["not connected", state => {
+      state.status = text({ connected: false, logged_in: true });
+    }, NOT_CONNECTED_WORDS],
+    ["not logged in", state => {
+      state.status = text({ connected: true, logged_in: false });
+    }, NOT_CONNECTED_WORDS],
+    ["status refused", state => {
+      state.status = { isError: true, content: [] };
+    }, NOT_ASKED_WORDS],
+    ["status unreadable", state => { state.status = text({}); },
+      NOT_ASKED_WORDS],
+    ["bridge error", state => {
+      state.recent = { isError: true, content: [] };
+    }, NOT_ASKED_WORDS],
+    ["bridge call failed", state => { state.recent = new Error("down"); },
+      NOT_ASKED_WORDS]
+  ];
+
+  for (const [label, fail, words] of cases) {
+    const w = world(undefined, true);
+    const good = w.state.status;
+
+    // Also inside the 10 minutes of the start: the later cause counts.
+    assert.ok(said(await w.look()).includes(SETTLING_WORDS), label);
+    w.state.seconds = T0 + 60;
+    fail(w.state);
+    await captureLogs(async () => w.look().catch(() => null));
+    w.state.status = good;
+    w.state.recent = null;
+    w.state.seconds = T0 + HOUR;
+
+    const answer = said(await w.look());
+
+    assert.ok(answer.includes(words), `${label}: ${answer}`);
+    assert.equal(answer.split(MORE_CAN_COME).length, 2, label);
+  }
+});
+
+// 700 messages stamped before the start, three to a second.
+test("While the place is held, a cut answer does not call older messages the newest", async () => {
+  const w = world(undefined, true);
+
+  w.state.archive = crowd(700);
+
+  const first = await w.look();
+
+  assert.match(first.text, /only the newest are here\./);
+
+  w.state.seconds = T0 + 60;
+
+  const second = await w.look();
+
+  assert.equal(second.structured?.truncated, true);
+  assert.match(
+    second.text,
+    /More arrived than fit in one answer: only the newest of those you were not shown yet are here\./
+  );
+  assert.doesNotMatch(second.text, /only the newest are here/);
+});
+
+test("A repeat that is cut says so, and claims nothing it did not deliver", async () => {
+  const w = world(undefined, true);
+
+  w.state.seconds = CALM;
+  w.state.archive = [message("first", CALM - 10)];
+  await w.look();
+  w.restart();
+
+  for (let i = 0; i < 200; i++) {
+    w.state.archive.push(message(`new${i}`, CALM + 300 + i));
+  }
+
+  w.state.seconds = CALM + 500;
+  assert.equal((await w.look()).structured?.total, 200);
+
+  // A backlog with older stamps: shown by this look, which is lost.
+  for (let i = 0; i < 30; i++) {
+    w.state.archive.push(message(`back${i}`, CALM + 100 + i));
+  }
+
+  w.state.seconds += 60;
+  assert.equal((await w.look()).structured?.total, 30);
+
+  const again = await w.look({ repeat: true });
+
+  assert.equal(again.structured?.truncated, true);
+  assert.ok(!ids(again.structured).some(id => id.startsWith("back")));
+  assert.ok(again.text.includes(
+    "(a repeat, cut: not all of it fits in this answer, so it may not " +
+    "hold your last look)."
+  ));
+  assert.doesNotMatch(again.text, /it covers|shown to you before/);
+  assert.match(
+    again.text,
+    /only the newest are here\. For the older ones call recent_messages with since /
+  );
+});
+
+test("After the place moved on, the notes of what is behind it are dropped", async () => {
+  const w = world(undefined, true);
+
+  w.state.archive = [message("a", T0 - 1000), message("b", T0 - 900)];
+  await w.look();
+  assert.deepEqual(w.place()?.times, [T0 - 1000, T0 - 900]);
+
+  w.state.seconds = CALM + HOUR;
+  w.state.archive.push(message("c", CALM + HOUR - 10));
+  await w.look();
+  assert.deepEqual(w.place()?.seen, [hash("c")]);
+});
+
+test("Through the Gateway: trouble of one account holds no other account's place", async () => {
+  await withFixture(async fixture => {
+    const clients = [];
+
+    for (const instance of ["friend-a", "friend-b"] as const) {
+      clients.push(await fixture.connectPath(
+        `/c/${give(fixture, instance)}/mcp`
+      ));
+    }
+
+    const [a, b] = clients as [typeof clients[0], typeof clients[0]];
+    const bridge = fixture.network.bridges["friend-a"];
+
+    fixture.clock.now += SETTLE_SECONDS * 1000;
+    bridge.mode = "down";
+    await fixture.call(a!, "whats_new");
+    bridge.mode = "ok";
+
+    assert.ok(
+      !(await fixture.call(b!, "whats_new")).text.includes(MORE_CAN_COME)
+    );
+    assert.ok(
+      (await fixture.call(a!, "whats_new")).text.includes(NOT_ASKED_WORDS)
+    );
+  });
+});
+
+test("Through the Gateway: a clock set back and forward again ends no settling", async () => {
+  await withFixture(async fixture => {
+    const client = await fixture.connectPath(
+      `/c/${give(fixture, "friend-a")}/mcp`
+    );
+    const set = (seconds: number) => {
+      fixture.clock.now += seconds * 1000;
+      fixture.clock.jumped += seconds * 1000;
+    };
+    const held = async () =>
+      (await fixture.call(client, "whats_new")).text.includes(MORE_CAN_COME);
+
+    assert.equal(await held(), true);
+    set(-3600);
+    assert.equal(await held(), true);
+    set(3600);
+    assert.equal(await held(), true);
+    set(SETTLE_SECONDS + 60);
+    assert.equal(await held(), true);
+
+    // Time that went by ends it.
+    fixture.clock.now += SETTLE_SECONDS * 1000;
+    assert.equal(await held(), false);
   });
 });

@@ -37,6 +37,7 @@ import { createApp } from "../../src/app.js";
 import { createAuthenticator } from "../../src/auth.js";
 import { config } from "../../src/config.js";
 import { FileAccountRegistry } from "../../src/registry.js";
+import type { WhatsNewStore } from "../../src/whats-new.js";
 
 import {
   INSTANCE_NAMES,
@@ -150,7 +151,12 @@ export interface MultiAccountFixture {
   // Connector files (content) by instance, as whatthebridge-instancectl
   // writes them. Empty: no connector link exists.
   connectors: Map<InstanceName, string>;
-  clock: { now: number };
+  // Links files (content) by instance, as ./setup.sh link writes
+  // them. Empty: no named link exists.
+  links: Map<InstanceName, string>;
+  // "jumped": how far the clock of the host was set forward, so that
+  // "now - jumped" is the time that really went by (milliseconds).
+  clock: { now: number; jumped: number };
   // token: sent as "Authorization: Bearer <token>" (a connector
   // key in the header form).
   connectPath(path: string, token?: string | null): Promise<Client>;
@@ -183,6 +189,8 @@ export interface FixtureOptions {
   // False: as WHATTHEBRIDGE_PAIRING_HELPER=off. Not given: on, whatever
   // the environment of the test run says.
   pairingHelper?: boolean;
+  // Where whats_new keeps its places. Not given: in memory.
+  whatsNewStore?: WhatsNewStore;
 }
 
 export function createFixture(
@@ -215,7 +223,8 @@ export function createFixture(
     new Map<InstanceName, string | null>();
 
   const connectors = new Map<InstanceName, string>();
-  const clock = { now: Date.now() };
+  const links = new Map<InstanceName, string>();
+  const clock = { now: Date.now(), jumped: 0 };
 
   const logs: string[] = [];
   const transcript: string[] = [];
@@ -264,8 +273,13 @@ export function createFixture(
     upstreamFetch: network.fetch,
     healthFetcher: network.healthFetch,
     connectorFile: instance => connectors.get(instance) ?? null,
+    linksFile: instance => links.get(instance) ?? null,
     now: () => clock.now,
-    pairingHelper: options.pairingHelper ?? true
+    elapsed: () => clock.now - clock.jumped,
+    pairingHelper: options.pairingHelper ?? true,
+    ...(options.whatsNewStore
+      ? { whatsNewStore: options.whatsNewStore }
+      : {})
   });
 
   function remember(response: Response): Response {
@@ -352,6 +366,7 @@ export function createFixture(
   return {
     network,
     connectors,
+    links,
     clock,
     logs,
     transcript,

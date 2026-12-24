@@ -34,9 +34,9 @@ function newKey(): string {
 function give(
   fixture: MultiAccountFixture,
   instance: InstanceName,
-  options: { subject?: string; issuedAt?: number } = {}
+  options: { subject?: string; issuedAt?: number; key?: string } = {}
 ): string {
-  const key = newKey();
+  const key = options.key ?? newKey();
 
   fixture.connectors.set(instance, [
     `CONNECTOR_KEY_SHA256=${createHash("sha256").update(key).digest("hex")}`,
@@ -97,7 +97,7 @@ test("The set-up page shows the values of its own key", async () => {
 
     // The three buttons, and nothing else that leaves the page.
     assert.deepEqual(hrefs(reply.text), [
-      claudeAddUrl(link), museOpenUrl(link), chatgptOpenUrl()
+      claudeAddUrl(), museOpenUrl(), chatgptOpenUrl()
     ]);
 
     // Only the health of this key's own bridge is asked.
@@ -108,24 +108,16 @@ test("The set-up page shows the values of its own key", async () => {
   });
 });
 
-test("The buttons carry the address to the three clients, and only there", () => {
-  const key = newKey();
-  const link = `https://join.gateway.example/c/${key}/mcp`;
-
-  const claude = new URL(claudeAddUrl(link));
+test("No button carries the address or the key to another site", () => {
+  const claude = new URL(claudeAddUrl());
 
   assert.equal(claude.origin + claude.pathname,
     "https://claude.ai/customize/connectors");
   assert.equal(claude.searchParams.get("modal"), "add-custom-connector");
   assert.equal(claude.searchParams.get("connectorName"), "WhatsApp");
-  assert.equal(claude.searchParams.get("connectorUrl"), link);
+  assert.equal(claude.searchParams.get("connectorUrl"), null);
 
-  const muse = new URL(museOpenUrl(link));
-
-  assert.equal(muse.origin + muse.pathname, "https://muse.ai/chat");
-  assert.equal(muse.searchParams.get("prompt"), musePrompt(link));
-  assert.equal(musePrompt(link).split("\n").length, 4);
-  assert.ok(musePrompt(link).split("\n")[0]!.endsWith(link));
+  assert.equal(museOpenUrl(), "https://muse.ai/chat");
 
   // ChatGPT gets a chat message, and a chat is kept: no address and
   // no key in it.
@@ -135,19 +127,38 @@ test("The buttons carry the address to the three clients, and only there", () =>
   assert.ok(
     chatgpt.searchParams.get("q")!.includes("No authentication")
   );
-  assert.ok(!chatgptOpenUrl().includes("join.gateway.example"));
   assert.ok(!chatgptOpenUrl().includes("/c/"));
+
+  const lines = musePrompt("https://x.example/c/k/mcp").split("\n");
+
+  assert.equal(lines.length, 4);
+  assert.ok(lines[0]!.endsWith("https://x.example/c/k/mcp"));
 });
 
-test("Only the Claude and the Muse button hold the key", async () => {
+test("No link of the page holds the key or this installation's address", async () => {
   await withFixture(async fixture => {
     const key = give(fixture, "friend-a");
-    const links = hrefs((await get(fixture, `/c/${key}/setup`)).text);
+    const page = (await get(fixture, `/c/${key}/setup`)).text;
+    const links = hrefs(page);
 
     assert.equal(links.length, 3);
-    assert.deepEqual(
-      links.map(href => href.includes(key)), [true, true, false]
-    );
+
+    for (const href of links) {
+      const read = decodeURIComponent(href);
+
+      assert.ok(!read.includes(key), href);
+      assert.ok(!read.includes("join.gateway.example"), href);
+      assert.ok(!read.includes("/c/"), href);
+    }
+
+    // The person pastes, and the page says so in both languages, with
+    // what pasting into a chat means.
+    assert.ok(page.includes("複製下面四行"));
+    assert.ok(page.includes("Copy the four lines below"));
+    assert.ok(page.includes("這四行含有你的 key"));
+    assert.ok(page.includes("These four lines hold your key"));
+    assert.ok(page.includes("複製下面的網址"));
+    assert.ok(page.includes("Copy the address below"));
   });
 });
 
@@ -247,7 +258,9 @@ test("The owner's page has no pairing step and asks no bridge", async () => {
 
 test("A friend whose WhatsApp is linked is not told to scan again", async () => {
   await withFixture(async fixture => {
-    const key = give(fixture, "friend-e");
+    // A fixed key, with the letters that the page is searched for: a
+    // random key held them now and then, and the test failed by chance.
+    const key = give(fixture, "friend-e", { key: "QR".padEnd(43, "A") });
 
     fixture.network.bridges["friend-e"].linkState = "linked";
 
@@ -257,7 +270,10 @@ test("A friend whose WhatsApp is linked is not told to scan again", async () => 
     assert.ok(reply.text.includes("Your WhatsApp is linked already"));
     assert.ok(!reply.text.includes("連接我的 WhatsApp"));
     assert.ok(!reply.text.includes("connect my WhatsApp"));
-    assert.ok(!reply.text.includes("QR"));
+    // Everything of the page but the key itself. The key is the only
+    // text of the page that differs from one run to the next.
+    assert.ok(reply.text.includes(key));
+    assert.ok(!reply.text.replaceAll(key, "").includes("QR"));
     assert.equal(
       fixture.network.bridges["friend-e"].requests.length, 1
     );
@@ -482,4 +498,117 @@ test("Text in the page is escaped", () => {
   assert.ok(!html.includes("<img"));
   assert.ok(!html.includes("<k>"));
   assert.ok(html.includes("&lt;img src=x onerror=1&gt;"));
+});
+
+// -------------------------------------------------------- named links
+
+// The first link of an instance and two named links beside it.
+function giveLinks(
+  fixture: MultiAccountFixture,
+  instance: InstanceName,
+  level: "core" | "extended" | "full" = "core"
+) {
+  const first = give(fixture, instance);
+  const keys = { "night-owl": newKey(), "morning-lark": newKey() };
+
+  fixture.links.set(instance, Object.entries(keys).map(([name, key]) =>
+    `${name} ${level} ${createHash("sha256").update(key).digest("hex")} ` +
+    `${Math.floor(Date.now() / 1000)} ${SUBJECTS[instance]}\n`
+  ).join(""));
+
+  return { first, ...keys };
+}
+
+test("The page of a named link shows its name, level and the hint for a task, and names no other", async () => {
+  await withFixture(async fixture => {
+    const keys = giveLinks(fixture, "friend-a");
+    const key = keys["night-owl"];
+    const reply = await get(fixture, `/c/${key}/setup`);
+
+    assert.equal(reply.status, 200);
+
+    const page = unescape(reply.text);
+
+    assert.ok(page.includes("這條連結：night-owl"));
+    assert.ok(page.includes("This link: night-owl"));
+    assert.ok(page.includes("權限：core（只讀，不會傳送或更改任何內容）"));
+    assert.ok(page.includes("Level: core (read only: nothing is sent or changed)"));
+    assert.ok(page.includes("以 reader「任務名稱」呼叫 whats_new"));
+    assert.ok(page.includes(
+      "For a scheduled task that needs its own place: call whats_new " +
+      "with reader <task name>."
+    ));
+    assert.ok(page.includes(
+      "排程任務要有自己的閱讀位置時，叫它以 reader「任務名稱」呼叫 whats_new。"
+    ));
+    // Escaped in the page.
+    assert.ok(reply.text.includes("reader &lt;task name&gt;"));
+    assert.ok(!reply.text.includes("<task"));
+
+    assert.ok(page.includes(`https://join.gateway.example/c/${key}/mcp`));
+    assert.ok(!reply.text.includes("morning-lark"));
+    assert.ok(!reply.text.includes(keys["morning-lark"]));
+    assert.ok(!reply.text.includes(keys.first));
+
+    for (const href of hrefs(reply.text)) {
+      assert.ok(!decodeURIComponent(href).includes(key), href);
+    }
+  });
+});
+
+test("The page shows what a link can do now when the account allows less", async () => {
+  await withFixture(async fixture => {
+    fixture.setAccounts(defaultAccounts().map(account =>
+      ({ ...account, permissionLevel: "core" as const })
+    ));
+
+    const keys = giveLinks(fixture, "friend-a", "full");
+    const page = unescape(
+      (await get(fixture, `/c/${keys["night-owl"]}/setup`)).text
+    );
+
+    assert.ok(page.includes("Level: full"));
+    assert.ok(page.includes("Now: core (read only: nothing is sent or changed)"));
+    assert.ok(page.includes("現在：core（只讀，不會傳送或更改任何內容）"));
+  });
+});
+
+test("The page of the first link is as before, and a removed link has no page", async () => {
+  await withFixture(async fixture => {
+    const before = give(fixture, "friend-a");
+    const plain = (await get(fixture, `/c/${before}/setup`)).text;
+    const keys = giveLinks(fixture, "friend-a");
+    const first = (await get(fixture, `/c/${keys.first}/setup`)).text;
+
+    assert.equal(first.replaceAll(keys.first, before), plain);
+    assert.ok(!first.includes("This link"));
+
+    assert.equal(
+      (await get(fixture, `/c/${keys["night-owl"]}/setup`)).status, 200
+    );
+
+    fixture.links.delete("friend-a");
+
+    assert.equal(
+      (await get(fixture, `/c/${keys["night-owl"]}/setup`)).status, 404
+    );
+  });
+});
+
+test("The values of a link are escaped", () => {
+  const page = pageSetup({
+    link: "l",
+    headerUrl: "h",
+    key: "k",
+    owner: false,
+    linked: false,
+    named: {
+      name: "<b>\"x\"&",
+      level: "core",
+      now: "core"
+    }
+  });
+
+  assert.ok(page.includes("&lt;b&gt;&quot;x&quot;&amp;"));
+  assert.ok(!page.includes("<b>"));
 });

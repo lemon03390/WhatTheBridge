@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="666" viewBox="0 0 720 666" role="img" aria-labelledby="t" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+<title id="t">Example with made-up messages: asking an assistant what is new on WhatsApp</title>
+<rect x="0.5" y="0.5" width="719" height="665" rx="18" fill="#f2f4f7" stroke="#c9d0d8"/>
+<text x="360" y="34" text-anchor="middle" font-size="14" font-weight="bold" fill="#14181d">Example with made-up messages</text>
+<rect x="428" y="58" width="268" height="60" rx="14" fill="#dbe9ff" stroke="#b4ccf2"/>
+<text x="446" y="80" font-size="12" font-weight="bold" fill="#4a5560">You</text>
+<text x="446" y="103" font-size="16" fill="#14181d">What did I miss on WhatsApp?</text>
+<rect x="24" y="130" width="550" height="126" rx="14" fill="#ffffff" stroke="#c9d0d8"/>
+<text x="42" y="152" font-size="12" font-weight="bold" fill="#4a5560">Assistant</text>
+<text x="42" y="175" font-size="16" fill="#14181d">This is my first look, so it covers the last 24 hours:</text>
+<text x="42" y="197" font-size="16" fill="#14181d">6 messages in 2 chats. In "Hiking group", Ming proposes 9 a.m.</text>
+<text x="42" y="219" font-size="16" fill="#14181d">on Saturday instead of 10, and Jo agrees. Karen asks if you</text>
+<text x="42" y="241" font-size="16" fill="#14181d">can bring the projector on Friday.</text>
+<text x="360" y="280" text-anchor="middle" font-size="13" fill="#5b6570">later</text>
+<rect x="553" y="296" width="143" height="60" rx="14" fill="#dbe9ff" stroke="#b4ccf2"/>
+<text x="571" y="318" font-size="12" font-weight="bold" fill="#4a5560">You</text>
+<text x="571" y="341" font-size="16" fill="#14181d">Anything new?</text>
+<rect x="24" y="368" width="525" height="104" rx="14" fill="#ffffff" stroke="#c9d0d8"/>
+<text x="42" y="390" font-size="12" font-weight="bold" fill="#4a5560">Assistant</text>
+<text x="42" y="413" font-size="16" fill="#14181d">2 messages since I last looked. Karen found a projector, so</text>
+<text x="42" y="435" font-size="16" fill="#14181d">you need not bring yours. Ming says to meet at exit B of</text>
+<text x="42" y="457" font-size="16" fill="#14181d">the station.</text>
+<text x="360" y="496" text-anchor="middle" font-size="13" fill="#5b6570">later</text>
+<rect x="553" y="512" width="143" height="60" rx="14" fill="#dbe9ff" stroke="#b4ccf2"/>
+<text x="571" y="534" font-size="12" font-weight="bold" fill="#4a5560">You</text>
+<text x="571" y="557" font-size="16" fill="#14181d">Anything new?</text>
+<rect x="24" y="584" width="135" height="60" rx="14" fill="#ffffff" stroke="#c9d0d8"/>
+<text x="42" y="606" font-size="12" font-weight="bold" fill="#4a5560">Assistant</text>
+<text x="42" y="629" font-size="16" fill="#14181d">Nothing new.</text>
+</svg>

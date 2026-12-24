@@ -23,9 +23,12 @@ services:
   # WhatsApp client.
   bridge:
     build:
-      context: https://github.com/StephanMeijer/whatsapp-mcp.git#cae6b92eb3d750957beebf4b7d7f64c8033f9097
-    image: local/whatsapp-mcp:quickstart-cae6b92
+      context: https://github.com/StephanMeijer/whatsapp-mcp.git#76c55b163a9edc5903a48a90c9ea5f96068ee95b
+    image: local/whatsapp-mcp:quickstart-76c55b1
     restart: unless-stopped
+    # At a stop the bridge waits for the messages that it still writes,
+    # which can take 30 seconds; Docker's usual 10 would kill it.
+    stop_grace_period: 60s
     user: "${GATEWAY_UID:?run ./setup.sh init first}:${GATEWAY_GID:?run ./setup.sh init first}"
 
     # The token that only the Gateway knows. The same file is the

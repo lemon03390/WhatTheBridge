@@ -3,15 +3,19 @@
 //
 // The bridge already answers "what arrived since <time>?"
 // (recent_messages). This tool keeps the time: one place for each
-// reader of each account. A reader is an assistant: when the same
-// connector is added to two assistants, each gives its own name and
-// keeps its own place.
+// reader of each account. A reader is an assistant. Each assistant can
+// have a link of its own (links.ts): its places are then in a scope of
+// their own, and its reader needs no name. On the first link of an
+// account, a name tells two readers apart.
 //
 // The place is the Gateway's own note. Nothing in WhatsApp changes:
 // no message is marked as read.
 //
 // The rule behind every choice here: a message shown twice is a small
 // fault, a message never shown is a large one.
+//
+// For a while after a start or after trouble with the bridge the place
+// is held ("settling", below).
 
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -40,10 +44,13 @@ export const WHATS_NEW_TOOL = Object.freeze({
     "\"claude\"): each reader has its own place, so two assistants on " +
     "the same account do not take each other's news. The first call " +
     "of a reader covers the last 24 hours. A call moves your place " +
-    "unless peek is true. If the answer of your last call did not " +
-    "reach you, call again with repeat true: it starts where that " +
-    "call started and shows everything again. No message is marked " +
-    "as read in WhatsApp. For a fixed time window use " +
+    "unless peek is true or the answer says otherwise. If the answer of your last call did not " +
+    "reach you, call again with repeat true: it goes back over at " +
+    "least your last look that showed new messages (a peek never " +
+    "counts), and shows again what was shown, as far as one answer " +
+    "holds; the answer says how far back it went. " +
+    "No message is marked as read in WhatsApp. For a fixed time " +
+    "window use " +
     "recent_messages.",
   inputSchema: {
     type: "object" as const,
@@ -63,8 +70,10 @@ export const WHATS_NEW_TOOL = Object.freeze({
       repeat: {
         type: "boolean",
         description:
-          "true: start where your last call started, for an answer " +
-          "that did not reach you (default false)"
+          "true: go back over at least your last look that showed new " +
+          "messages (a peek never counts), for an answer that did not " +
+          "reach you, as far as one answer holds; the answer says how " +
+          "far back it went (default false)"
       },
       include_from_me: {
         type: "boolean",
@@ -81,14 +90,55 @@ export const WHATS_NEW_TOOL = Object.freeze({
     additionalProperties: false
   },
   annotations: {
-    // The tool reads WhatsApp and changes nothing there. What it
-    // writes is its own note of where the reader stopped. A caller
-    // that gives up before the answer is ready moves no place, and
-    // two calls at once get the same answer.
+    // Marked as reading, on purpose: the tool changes nothing in
+    // WhatsApp. What it writes is the Gateway's own note of where the
+    // reader stopped, and a client that asked the person to confirm
+    // every "what is new?" would defeat the tool.
+    //
+    // A client that trusts the hint may send the call again by
+    // itself. A retry after the first call moved the place gets only
+    // what came since; "repeat" brings back the rest, also when the
+    // retry showed new messages if the reader has a "before" (below).
+    // Else, and after two such retries, recent_messages with a time is
+    // what is left. A caller that closes its request before the
+    // answer is ready moves no place; a notifications/cancelled sent
+    // as a request of its own is not noticed. Two calls at once get
+    // the same answer.
     readOnlyHint: true,
     destructiveHint: false,
     idempotentHint: false,
     openWorldHint: false
+  }
+});
+
+// What a request by a named link sees. The link is the assistant, so
+// no name is asked for. The first link and the sign-in keep the words
+// above: an assistant there that passes its own name goes on doing so,
+// and keeps its place.
+export const WHATS_NEW_LINK_TOOL = Object.freeze({
+  ...WHATS_NEW_TOOL,
+  description: WHATS_NEW_TOOL.description.replace(
+    "Pass your own assistant name as reader (for example " +
+    "\"claude\"): each reader has its own place, so two assistants on " +
+    "the same account do not take each other's news. The first call " +
+    "of a reader covers the last 24 hours.",
+    "Leave reader out. Pass it only when the user gave a name for a " +
+    "separate place, for example a scheduled task: each reader has " +
+    "its own place. A first look covers the last 24 hours, unless " +
+    "the answer says that it starts elsewhere."
+  ),
+  inputSchema: {
+    ...WHATS_NEW_TOOL.inputSchema,
+    properties: {
+      ...WHATS_NEW_TOOL.inputSchema.properties,
+      reader: {
+        type: "string",
+        description:
+          "Leave out. Only for a separate place that the user named " +
+          "(for example a scheduled task), the same name in every " +
+          "call: 1 to 32 letters, digits, hyphens or underscores"
+      }
+    }
   }
 });
 
@@ -126,6 +176,10 @@ export const MAX_READERS = 16;
 // new reader needs one.
 export const READER_IDLE_SECONDS = 30 * 24 * 60 * 60;
 
+// A named link is one assistant: its own reader, whose name is the
+// link's, and a few more, for example for a scheduled task.
+export const MAX_LINK_READERS = 4;
+
 const READER = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 // The form of an instance name. A state file with another kind of
@@ -138,13 +192,24 @@ const SCOPE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export interface Place {
   // Where the next look starts.
   place: number;
-  // Where the last look started.
+  // Where the last look that was noted and showed new messages
+  // started (the first look, when none has).
   previous: number;
+  // What `previous` was before it last moved on: where repeat starts,
+  // so that a retry which shows new messages does not put repeat past
+  // the answer that was lost. Absent after a first look and in a state
+  // file of an earlier version (repeat then starts at `previous`).
+  // Never later than `previous`.
+  before?: number;
   // When the last look ended, by the clock of this host. Used only
   // to find a reader that has not looked for a long time.
   at: number;
   // Hashes of the messages at or after `place` that a look has shown.
   seen: string[];
+  // The time of the message of each hash in `seen`, in the same
+  // order, or null for a message with no time. It tells which hashes
+  // can still match. A state file of an earlier version has none.
+  times?: (number | null)[];
 }
 
 export interface WhatsNewStore {
@@ -158,7 +223,14 @@ export interface WhatsNewStore {
   // set and remove throw when the change could not be written to
   // disk. The change is kept in memory in that case too.
   set(scope: string, reader: string, place: Place): void;
-  remove(scope: string, reader: string): void;
+  // note: remember that this reader's place was given up, so that it
+  // is told when it comes back (readers of named links only).
+  remove(scope: string, reader: string, note?: boolean): void;
+  // True from such a removal until the reader has a place again.
+  gaveUp(scope: string, reader: string): boolean;
+  // True for a reader of a named link that "forget" took away
+  // (readers.ts), until it has a place again.
+  wasReset(scope: string, reader: string): boolean;
 }
 
 type Marks = Map<string, Map<string, Place>>;
@@ -193,12 +265,34 @@ function isSeen(value: unknown): value is string[] {
   );
 }
 
+// Times that do not fit their hashes are not used: the hashes are
+// then read as those of an earlier version, and stay.
+function isTimes(
+  value: unknown,
+  count: number
+): value is (number | null)[] {
+  return (
+    Array.isArray(value) &&
+    value.length === count &&
+    value.every(item => item === null || isTime(item))
+  );
+}
+
 function copy(place: Place): Place {
-  return { ...place, seen: [...place.seen] };
+  return {
+    ...place,
+    seen: [...place.seen],
+    ...(place.times ? { times: [...place.times] } : {})
+  };
 }
 
 export class MemoryWhatsNewStore implements WhatsNewStore {
   protected readonly marks: Marks = new Map();
+  // scope -> readers whose place was given up, the oldest first.
+  protected readonly givenUp = new Map<string, Set<string>>();
+  // scope -> the forgotten readers of a named link, the oldest first,
+  // each with the place an older Gateway reads for it.
+  protected readonly resets = new Map<string, Map<string, Place>>();
 
   get persistent(): boolean {
     return false;
@@ -223,18 +317,172 @@ export class MemoryWhatsNewStore implements WhatsNewStore {
 
     ofScope.set(reader, copy(place));
     this.marks.set(scope, ofScope);
+    this.givenUp.get(scope)?.delete(reader);
+    this.resets.get(scope)?.delete(reader);
   }
 
-  remove(scope: string, reader: string): void {
+  remove(scope: string, reader: string, note = false): void {
     this.marks.get(scope)?.delete(reader);
+
+    if (note) this.noteGivenUp(scope, reader);
   }
+
+  gaveUp(scope: string, reader: string): boolean {
+    return this.givenUp.get(scope)?.has(reader) === true;
+  }
+
+  wasReset(scope: string, reader: string): boolean {
+    return this.resets.get(scope)?.has(reader) === true;
+  }
+
+  // At most as many as an account has readers: the oldest is dropped.
+  protected noteReset(scope: string, reader: string, place: Place): void {
+    const ofScope = this.resets.get(scope) ?? new Map<string, Place>();
+
+    ofScope.delete(reader);
+    ofScope.set(reader, place);
+
+    for (const oldest of ofScope.keys()) {
+      if (ofScope.size <= MAX_READERS) break;
+
+      ofScope.delete(oldest);
+    }
+
+    this.resets.set(scope, ofScope);
+  }
+
+  // At most as many as an account has readers: the oldest is dropped.
+  protected noteGivenUp(scope: string, reader: string): void {
+    const names = this.givenUp.get(scope) ?? new Set<string>();
+
+    names.add(reader);
+
+    for (const oldest of names) {
+      if (names.size <= MAX_READERS) break;
+
+      names.delete(oldest);
+    }
+
+    this.givenUp.set(scope, names);
+  }
+}
+
+// What a state file holds. "ok: false": not a state file of this
+// version. An entry or a note that is not ours is left out and counted.
+export type StateContent =
+  | { ok: false }
+  | {
+      ok: true;
+      marks: [scope: string, reader: string, place: Place][];
+      givenUp: [scope: string, reader: string][];
+      // Entries with "reset": true: forgotten readers of named links.
+      reset: [scope: string, reader: string, place: Place][];
+      dropped: number;
+      droppedGivenUp: number;
+    };
+
+// Reads the text of a state file. It touches no file: the store and the
+// reader list (readers.ts) both use it.
+export function parseState(content: string): StateContent {
+  let data: unknown;
+
+  try {
+    data = JSON.parse(content);
+  } catch {
+    // Not JSON is one way not to be a state file: the caller says so.
+    data = null;
+  }
+
+  if (!isRecord(data) || data.version !== 1 || !isRecord(data.marks)) {
+    return { ok: false };
+  }
+
+  const marks: [string, string, Place][] = [];
+  const reset: [string, string, Place][] = [];
+  let dropped = 0;
+
+  for (const [scope, ofScope] of Object.entries(data.marks)) {
+    if (!SCOPE.test(scope) || !isRecord(ofScope)) {
+      dropped++;
+      continue;
+    }
+
+    for (const [reader, entry] of Object.entries(ofScope)) {
+      if (
+        READER.test(reader) &&
+        isRecord(entry) &&
+        isTime(entry.place) &&
+        isTime(entry.previous) &&
+        isTime(entry.at) &&
+        isSeen(entry.seen)
+      ) {
+        (entry.reset === true ? reset : marks).push([scope, reader, {
+          place: entry.place,
+          previous: entry.previous,
+          at: entry.at,
+          seen: entry.seen,
+          ...(isTimes(entry.times, entry.seen.length)
+            ? { times: entry.times }
+            : {}),
+          // One that does not fit is not used: repeat then starts
+          // at previous.
+          ...(isTime(entry.before) && entry.before < entry.previous
+            ? { before: entry.before }
+            : {})
+        }]);
+      } else {
+        dropped++;
+      }
+    }
+  }
+
+  return {
+    ok: true, marks, reset, dropped, ...parseGivenUp(data.givenUp)
+  };
+}
+
+function parseGivenUp(givenUp: unknown) {
+  const found: [string, string][] = [];
+  let droppedGivenUp =
+    givenUp === undefined || isRecord(givenUp) ? 0 : 1;
+
+  for (const [scope, names] of Object.entries(
+    isRecord(givenUp) ? givenUp : {}
+  )) {
+    if (!SCOPE.test(scope) || !Array.isArray(names)) {
+      droppedGivenUp++;
+      continue;
+    }
+
+    for (const name of names) {
+      if (typeof name === "string" && READER.test(name)) {
+        found.push([scope, name]);
+      } else {
+        droppedGivenUp++;
+      }
+    }
+  }
+
+  return { givenUp: found, droppedGivenUp };
 }
 
 export const STATE_FILE = "whats-new.json";
 
 // One small JSON file:
 //   { "version": 1,
-//     "marks": { scope: { reader: { place, previous, at, seen } } } }
+//     "marks": { scope: { reader:
+//       { place, previous, at, seen, times, before } } } }
+// "times" and "before" may be missing: the files of an earlier version
+// have none, and an earlier version reads a file that has them (and
+// leaves them out when it writes). So does "givenUp": { scope: [reader] }, which a
+// file has only when a reader of a named link gave up its place.
+//
+// An entry can have "reset": true: "forget" (readers.ts) took away
+// that reader of a named link. This version reads it as no place, and
+// the reader's next look covers 24 hours. An earlier version does not
+// know the field: it reads a place 24 hours before the forget, so it
+// shows more, never less, and leaves the field out when it writes.
+//
 // It holds names, times and hashes only: no message content, no
 // phone number.
 //
@@ -323,19 +571,9 @@ export class FileWhatsNewStore extends MemoryWhatsNewStore {
       return;
     }
 
-    let data: unknown;
+    const state = parseState(content);
 
-    try {
-      data = JSON.parse(content);
-    } catch {
-      data = null;
-    }
-
-    if (
-      !isRecord(data) ||
-      data.version !== 1 ||
-      !isRecord(data.marks)
-    ) {
+    if (!state.ok) {
       this.lostAt = Date.now() / 1000;
 
       // Not ours, or of another release. It is moved aside, so the
@@ -350,36 +588,28 @@ export class FileWhatsNewStore extends MemoryWhatsNewStore {
     }
 
     // An entry that is not ours is left out; the others are kept.
-    let dropped = 0;
-
-    for (const [scope, ofScope] of Object.entries(data.marks)) {
-      if (!SCOPE.test(scope) || !isRecord(ofScope)) {
-        dropped++;
-        continue;
-      }
-
-      for (const [reader, entry] of Object.entries(ofScope)) {
-        if (
-          READER.test(reader) &&
-          isRecord(entry) &&
-          isTime(entry.place) &&
-          isTime(entry.previous) &&
-          isTime(entry.at) &&
-          isSeen(entry.seen)
-        ) {
-          super.set(scope, reader, {
-            place: entry.place,
-            previous: entry.previous,
-            at: entry.at,
-            seen: entry.seen
-          });
-        } else {
-          dropped++;
-        }
-      }
+    for (const [scope, reader, place] of state.marks) {
+      super.set(scope, reader, place);
     }
 
-    if (dropped > 0) {
+    for (const [scope, reader, place] of state.reset) {
+      this.noteReset(scope, reader, place);
+    }
+
+    // A note that is not ours is left out: no place depends on it.
+    for (const [scope, reader] of state.givenUp) {
+      if (!this.get(scope, reader)) this.noteGivenUp(scope, reader);
+    }
+
+    if (state.droppedGivenUp > 0) {
+      console.warn(JSON.stringify({
+        event: "whats_new_state_unreadable",
+        reason: "invalid_given_up",
+        dropped: state.droppedGivenUp
+      }));
+    }
+
+    if (state.dropped > 0) {
       this.lostAt = Date.now() / 1000;
 
       // The file as it was is copied aside: the first save writes
@@ -387,7 +617,7 @@ export class FileWhatsNewStore extends MemoryWhatsNewStore {
       console.warn(JSON.stringify({
         event: "whats_new_state_unreadable",
         reason: "invalid_entries",
-        dropped,
+        dropped: state.dropped,
         keptAs: this.setAside(false)
       }));
     } else {
@@ -428,13 +658,39 @@ export class FileWhatsNewStore extends MemoryWhatsNewStore {
     this.save();
   }
 
-  override remove(scope: string, reader: string): void {
-    super.remove(scope, reader);
+  override remove(scope: string, reader: string, note = false): void {
+    super.remove(scope, reader, note);
+    this.save();
+  }
+
+  // Takes these places, and the notes of them, away with one write
+  // (readers.ts, with no Gateway running). A reader of a named link is
+  // marked, so that its next look does not start where a reader of the
+  // first link stood. "now" is in Unix seconds. Throws when the file
+  // could not be written; it is then as it was.
+  forget(
+    readers: readonly [scope: string, reader: string][],
+    now: number
+  ): void {
+    for (const [scope, reader] of readers) {
+      this.marks.get(scope)?.delete(reader);
+      this.givenUp.get(scope)?.delete(reader);
+
+      // "_" stands in the scope of a named link only.
+      if (scope.includes("_")) {
+        const place = now - FIRST_LOOK_SECONDS;
+
+        this.noteReset(
+          scope, reader, { place, previous: place, at: now, seen: [] }
+        );
+      }
+    }
+
     this.save();
   }
 
   private save(): void {
-    const marks: Record<string, Record<string, Place>> = {};
+    const marks: Record<string, Record<string, unknown>> = {};
 
     for (const [name, ofScope] of this.marks) {
       if (ofScope.size > 0) {
@@ -442,7 +698,23 @@ export class FileWhatsNewStore extends MemoryWhatsNewStore {
       }
     }
 
-    const content = JSON.stringify({ version: 1, marks }) + "\n";
+    for (const [name, ofScope] of this.resets) {
+      for (const [reader, place] of ofScope) {
+        (marks[name] ??= {})[reader] = { ...place, reset: true };
+      }
+    }
+
+    const givenUp: Record<string, string[]> = {};
+
+    for (const [name, names] of this.givenUp) {
+      if (names.size > 0) givenUp[name] = [...names];
+    }
+
+    const content = JSON.stringify({
+      version: 1,
+      marks,
+      ...(Object.keys(givenUp).length > 0 ? { givenUp } : {})
+    }) + "\n";
 
     // Nothing to write when the file holds this already.
     if (content === this.onDisk) return;
@@ -502,11 +774,115 @@ export function errorCode(error: unknown): string {
 // What a bridge tool returns, and so what this tool returns.
 export type ToolResult = Awaited<ReturnType<typeof callUpstreamTool>>;
 
+// After a sleep of the machine, a restart of the bridge or a new link,
+// WhatsApp hands over what waited, and the newest can come first. A
+// place that moved then would pass messages that are not there yet. So
+// for a while a look answers as usual and notes what it showed, and
+// does not move the place: what comes late is found by the next look.
+// Nothing is shown twice for it, up to the bounds of MAX_SEEN and of
+// one answer.
+//
+// That while is:
+// - 10 minutes from the start of the Gateway. A start is not trouble a
+//   look saw: the backlog has these minutes whether anybody looks or
+//   not;
+// - after a look saw trouble (not connected, status unreadable, a
+//   bridge error, a failed call): until a good look, and 10 minutes
+//   from that one. The trouble can last far longer than 10 minutes, and
+//   the backlog starts when it ends.
+// A good look is one that got the bridge's list, also a peek or a
+// cancelled one: it saw a working bridge.
+//
+// The bridge says no time of its connection, so this is what the
+// Gateway saw itself. It does not cover trouble no look saw, or a
+// backlog that takes longer.
+//
+// The 10 minutes are measured on a clock that only goes forward, not on
+// the clock of the host: that one can be set, and would then end them
+// early or stretch them. Such a clock can stand still while the machine
+// sleeps: the place is then held longer, which skips nothing.
+export const SETTLE_SECONDS = 10 * 60;
+
+// Why the place is held.
+export type SettlingCause = "start" | "not_connected" | "not_asked";
+
+export interface Settling {
+  // Why the place is held now, or null when it is not.
+  active(): SettlingCause | null;
+  // A look saw trouble.
+  note(cause: Exclude<SettlingCause, "start">): void;
+  // Called before the bridge is asked. The function it gives is called
+  // when the bridge gave a usable answer: it starts the 10 minutes
+  // after trouble. It does nothing when trouble was seen in between:
+  // the answer is older than that trouble.
+  watch(): () => void;
+}
+
+// The settling of each instance, for one run of the Gateway. In memory
+// only: a start settles by itself. "elapsed" is in milliseconds and
+// never goes back.
+export function createSettling(
+  elapsed: () => number
+): (instance: string) => Settling {
+  const length = SETTLE_SECONDS * 1000;
+  const atStart = elapsed() + length;
+  const states = new Map<string, {
+    troubled: boolean;
+    seen: number;
+    until: number;
+    cause: SettlingCause;
+  }>();
+
+  return instance => {
+    const state = states.get(instance) ??
+      { troubled: false, seen: 0, until: atStart, cause: "start" as const };
+
+    states.set(instance, state);
+
+    return {
+      active() {
+        return state.troubled || elapsed() < state.until
+          ? state.cause
+          : null;
+      },
+      note(cause) {
+        state.troubled = true;
+        state.cause = cause;
+        state.seen++;
+      },
+      watch() {
+        const seen = state.seen;
+
+        return () => {
+          if (state.troubled && state.seen === seen) {
+            state.troubled = false;
+            state.until = elapsed() + length;
+          }
+        };
+      }
+    };
+  };
+}
+
+// What the answer says first while the place is held.
+const SETTLING_WORDS: Record<SettlingCause, string> = {
+  start: "This server was started a short time ago",
+  not_connected: "An earlier look found WhatsApp not connected",
+  not_asked:
+    "An earlier look could not get an answer from the WhatsApp bridge"
+};
+
 export interface WhatsNewContext {
+  // Absent: no look settles. app.ts always gives it.
+  settling?: Settling;
   store: WhatsNewStore;
   // The account the places belong to: the instance and the subject
   // of the registry entry of the verified caller. Never request input.
+  // For a named link: that of the account, "_" and the link's name.
   scope: string;
+  // Set for a named link: its name, and the scope of the account's
+  // first link.
+  link?: { name: string; firstScope: string };
   // Milliseconds, as Date.now().
   now: () => number;
   // True when the caller has gone (the request was cancelled). Then
@@ -637,7 +1013,11 @@ interface Input {
 
 const ARGUMENTS = ["reader", "peek", "repeat", "include_from_me", "limit"];
 
-function parseInput(given: Record<string, unknown>): Input | string {
+// unnamed: the reader of a call that names none.
+function parseInput(
+  given: Record<string, unknown>,
+  unnamed: string
+): Input | string {
   for (const name of Object.keys(given)) {
     if (!ARGUMENTS.includes(name)) {
       return `Unknown argument. Arguments: ${ARGUMENTS.join(", ")}.`;
@@ -649,7 +1029,7 @@ function parseInput(given: Record<string, unknown>): Input | string {
     Object.entries(given).filter(([, value]) => value !== null)
   );
 
-  const reader = args.reader ?? "default";
+  const reader = args.reader ?? unnamed;
 
   if (typeof reader !== "string" || !READER.test(reader.toLowerCase())) {
     return "reader must be 1 to 32 letters, digits, hyphens or " +
@@ -683,16 +1063,17 @@ function parseInput(given: Record<string, unknown>): Input | string {
   };
 }
 
-// The reader of the account that looked longest ago, when that is
-// long enough ago to give up its slot.
+// The reader of these that looked longest ago, when that is long
+// enough ago to give up its slot.
 function idleReader(
   store: WhatsNewStore,
   scope: string,
+  readers: string[],
   now: number
 ): string | null {
   let idle: { reader: string; at: number } | null = null;
 
-  for (const reader of store.readers(scope)) {
+  for (const reader of readers) {
     const at = store.get(scope, reader)?.at;
 
     if (at !== undefined && (idle === null || at < idle.at)) {
@@ -706,19 +1087,71 @@ function idleReader(
 }
 
 // Whether a reader that has no place may take one now, and which
-// idle reader gives up its slot for it.
+// idle reader gives up its slot for it. The own reader of a named link
+// always has its place: it is not one of those counted, and it gives
+// up its place to nobody.
 function slotFor(
-  store: WhatsNewStore,
-  scope: string,
+  context: WhatsNewContext,
+  reader: string,
   now: number
 ): { free: boolean; giveUp: string | null } {
-  if (store.readers(scope).length < MAX_READERS) {
+  const { store, scope, link } = context;
+
+  if (reader === link?.name) {
     return { free: true, giveUp: null };
   }
 
-  const giveUp = idleReader(store, scope, now);
+  const others = store.readers(scope).filter(name => name !== link?.name);
+  const most = link ? MAX_LINK_READERS - 1 : MAX_READERS;
+
+  if (others.length < most) {
+    return { free: true, giveUp: null };
+  }
+
+  const giveUp = idleReader(store, scope, others, now);
 
   return { free: giveUp !== null, giveUp };
+}
+
+// The readers of a named link, its own first, whether it has looked
+// or not.
+function linkReaders(context: WhatsNewContext, name: string): string[] {
+  return [
+    name,
+    ...context.store.readers(context.scope).filter(other => other !== name)
+  ];
+}
+
+// Where a reader of a named link that has no place starts, when
+// something says more than "24 hours ago": where the reader of the
+// same name stood on the first link (a link named for an assistant
+// goes on where that assistant stopped), or the link's own place. With
+// both, the earlier one: a message shown twice is the smaller fault.
+function startOf(
+  context: WhatsNewContext,
+  reader: string
+): { since: number; from: string } | null {
+  const { store, scope, link } = context;
+
+  // A forgotten reader starts 24 hours back.
+  if (!link || store.wasReset(scope, reader)) return null;
+
+  const own = reader === link.name ? null : store.get(scope, link.name);
+  const old = store.get(link.firstScope, reader);
+
+  if (old && (!own || old.place <= own.place)) {
+    return {
+      since: old.place,
+      from: `from where the reader "${reader}" of your first link stood`
+    };
+  }
+
+  return own
+    ? {
+        since: own.place,
+        from: `from where the reader "${link.name}" of this link stands`
+      }
+    : null;
 }
 
 export async function whatsNew(
@@ -726,13 +1159,13 @@ export async function whatsNew(
   args: Record<string, unknown>,
   callBridge: CallBridge
 ): Promise<ToolResult> {
-  const input = parseInput(args);
+  const input = parseInput(args, context.link?.name ?? "default");
 
   if (typeof input === "string") {
     return refuse("invalid_arguments", input);
   }
 
-  const { store, scope } = context;
+  const { store, scope, link } = context;
   const { reader } = input;
 
   const seconds = () => Math.floor(context.now() / 1000);
@@ -746,22 +1179,44 @@ export async function whatsNew(
   if (
     last === null &&
     !input.peek &&
-    !slotFor(store, scope, now).free
+    !slotFor(context, reader, now).free
   ) {
     return refuse(
       "too_many_readers",
-      `This account already has ${MAX_READERS} readers. Use one ` +
-      `of them: ${store.readers(scope).join(", ")}.`
+      link
+        ? `This link already has ${MAX_LINK_READERS} readers (its own ` +
+          `and ${MAX_LINK_READERS - 1} more). Leave reader out, or use ` +
+          `one of them: ${linkReaders(context, link.name).join(", ")}.`
+        : `This account already has ${MAX_READERS} readers. Use one ` +
+          `of them: ${store.readers(scope).join(", ")}.`
     );
   }
+
+  // Asked before the bridge is read, and again after it: what was read
+  // while settling stays so.
+  const settlingAtStart = context.settling?.active() ?? null;
+  const worked = context.settling?.watch();
+
+  // A call that fails is trouble too. It is not handled here: the
+  // caller of whatsNew logs it.
+  const ask: CallBridge = async (name, toolArgs) => {
+    try {
+      return await callBridge(name, toolArgs);
+    } catch (error) {
+      context.settling?.note("not_asked");
+      throw error;
+    }
+  };
 
   // A bridge that is not connected to WhatsApp has an archive that
   // stands still. Its answer would be "nothing new", and what
   // WhatsApp delivers after the bridge is back would look as if it
   // had been there. So: no look, no move.
-  const status = await callBridge("connection_status", {});
+  const status = await ask("connection_status", {});
 
   if (status.isError === true) {
+    context.settling?.note("not_asked");
+
     return refuse(
       "status_unreadable",
       "The WhatsApp connection could not be checked, so nothing was " +
@@ -779,6 +1234,8 @@ export async function whatsNew(
     typeof state.connected !== "boolean" ||
     typeof state.logged_in !== "boolean"
   ) {
+    context.settling?.note("not_asked");
+
     return refuse(
       "status_unreadable",
       "The WhatsApp connection could not be checked, so nothing was " +
@@ -787,6 +1244,8 @@ export async function whatsNew(
   }
 
   if (!state.connected || !state.logged_in) {
+    context.settling?.note("not_connected");
+
     return refuse(
       "not_connected",
       "WhatsApp is not connected now, so new messages cannot be " +
@@ -796,14 +1255,18 @@ export async function whatsNew(
   }
 
   const firstLook = last === null;
+  // Asked before anything is written: a new place clears the note.
+  const cameBack = firstLook && link !== undefined &&
+    store.gaveUp(scope, reader);
   const repeated = last !== null && input.repeat;
 
   // The clock of this host is used for the first look only. After
   // it, a place is a time of WhatsApp (see below), so a clock that is
   // wrong, or was wrong once, hides nothing.
+  const start = firstLook ? startOf(context, reader) : null;
   const since = last === null
-    ? now - FIRST_LOOK_SECONDS
-    : repeated ? last.previous : last.place;
+    ? start?.since ?? now - FIRST_LOOK_SECONDS
+    : repeated ? last.before ?? last.previous : last.place;
 
   // What this reader was shown is left out below; a repeated look
   // shows everything again.
@@ -816,7 +1279,7 @@ export async function whatsNew(
   const wanted = input.limit ?? DEFAULT_LIMIT;
   const asked = Math.min(MAX_LIMIT, wanted + already.size);
 
-  const result = await callBridge("recent_messages", {
+  const result = await ask("recent_messages", {
     since: iso(since),
     ...(input.includeFromMe ? { include_from_me: true } : {}),
     ...(input.limit !== null || asked !== DEFAULT_LIMIT
@@ -825,6 +1288,8 @@ export async function whatsNew(
   });
 
   if (result.isError === true) {
+    context.settling?.note("not_asked");
+
     // The bridge's own words go to the assistant unchanged.
     return refuse(
       "bridge_error",
@@ -855,9 +1320,14 @@ export async function whatsNew(
     );
   }
 
+  // The bridge gave its list: after trouble, the 10 minutes start now.
+  worked?.();
+
   // From here to the end nothing waits: what is read from the store
   // now is what is written.
   const ended = seconds();
+  const held = context.settling?.active() ?? settlingAtStart;
+  const settling = held !== null;
 
   // Every message of the answer, with what is needed to sort it.
   interface Entry {
@@ -938,18 +1408,52 @@ export async function whatsNew(
   const written = store.get(scope, reader);
   const base = written?.place ?? last?.place ?? since;
 
-  const target = newest === null
+  // While settling the place stays: what was shown is noted below, and
+  // a late message is found from the same place.
+  const target = newest === null || settling
     ? base
     : Math.max(base, newest - OVERLAP_SECONDS);
 
   // What the next look must leave out: what this reader was shown
-  // before and now. A message with no time could be after the place.
-  const noted = returned
-    .filter(entry => entry.time === null || entry.time >= target)
-    .map(entry => entry.hash);
+  // before and now, as far as it can still come back. The next looks
+  // ask from the place or later, so a message before the place cannot.
+  // Each hash is kept with the time of its message.
+  const times = new Map<string, number | null>();
 
-  const seen = [...new Set([...(written?.seen ?? []), ...noted])]
+  if (written) {
+    // A state file of an earlier version has no times. A hash of it
+    // was noted by a look whose newest message was at most this late:
+    // that look set the place no earlier than 120 seconds before it.
+    // (A message stamped ahead of the clock can be later. When the
+    // answer holds it, its own time is taken below.)
+    const latest = Math.min(
+      MAX_TIME,
+      Math.max(written.place + OVERLAP_SECONDS, written.at)
+    );
+
+    written.seen.forEach((hash, index) => {
+      const time = written.times?.[index];
+
+      times.set(hash, time === undefined ? latest : time);
+    });
+  }
+
+  for (const entry of returned) {
+    // A message with no time could be after the place.
+    if (
+      times.has(entry.hash) ||
+      entry.time === null ||
+      entry.time >= target
+    ) {
+      times.set(entry.hash, entry.time);
+    }
+  }
+
+  const remembered = [...times]
+    .filter(([, time]) => time === null || time >= target)
     .slice(-MAX_SEEN);
+
+  const seen = remembered.map(([hash]) => hash);
 
   const kept: unknown[] = [];
   let shown = 0;
@@ -964,6 +1468,22 @@ export async function whatsNew(
     if (messages.length > 0) kept.push({ ...chat.record, messages });
   });
 
+  // Where repeat will start, two answers back. A look with nothing new
+  // leaves both alone (it may be the retry of a caller whose last
+  // answer was lost), and so does a repeat.
+  const unchanged = written !== null && (shown === 0 || repeated);
+  const previous = unchanged ? written.previous : since;
+  // `before` takes the old `previous` only when `previous` moves on.
+  // Two looks from one start leave it, and so does a slow look that
+  // started earlier than a quicker one noted: repeat then goes further
+  // back, never less far.
+  const earlier = written !== null && written.previous < previous
+    ? written.previous
+    : written?.before;
+  const before = earlier !== undefined && earlier < previous
+    ? earlier
+    : undefined;
+
   const list = {
     ...payload,
     chats: kept,
@@ -977,7 +1497,7 @@ export async function whatsNew(
   // last one meanwhile.
   const cancelled = context.cancelled?.() === true;
   const slot = written === null
-    ? slotFor(store, scope, ended)
+    ? slotFor(context, reader, ended)
     : { free: true, giveUp: null };
 
   const move = !input.peek && !cancelled && slot.free;
@@ -985,26 +1505,85 @@ export async function whatsNew(
 
   const window =
     `from ${iso(since)} to ${iso(now)}` +
-    (firstLook
+    (start
+      ? ` (first look of this reader: ${start.from}).` +
+        (store.placesLost
+          ? " The saved places could not be read when the server " +
+            "started, so this reader may have had a place of its own."
+          : "")
+      : firstLook
       ? store.placesLost
         ? " (the saved places could not be read when the server " +
           "started, so this is a first look again: the last 24 hours)."
         : " (first look: the last 24 hours)."
+      : repeated && truncated
+        // Nothing is claimed for a repeat that does not fit: the look
+        // it was asked for can be among what was left out.
+        ? " (a repeat, cut: not all of it fits in this answer, so it " +
+          "may not hold your last look)."
       : repeated
-        ? " (the same start as your last call)."
+        // With "before" the start is earlier than that of the last
+        // look with new messages. Without it (a state file of an
+        // earlier version, or no later start yet) nothing tells
+        // whether a look before that one is in the window.
+        ? last.before !== undefined
+          ? " (a repeat: it covers your last look that showed new " +
+            "messages and at least one look before it)."
+          : " (a repeat: it covers your last look that showed new " +
+            "messages, but maybe none before it: recent_messages with " +
+            "a time has anything older)."
         : ".");
 
-  const older = truncated
+  // The call for the messages that are not here. The bridge's until
+  // is exclusive and a stamp is a whole second: one second is added,
+  // so that the others of the second of the cut are in the window.
+  const olderCall = truncated
+    ? {
+        since: iso(since),
+        until: oldest === null
+          ? null
+          : iso(Math.max(oldest, since) + 1),
+        // What the bridge gives at most. With its default of 200 the
+        // older ones would be cut again sooner.
+        limit: MAX_LIMIT,
+        // The bridge leaves the user's own messages out by default.
+        ...(input.includeFromMe ? { include_from_me: true } : {})
+      }
+    : null;
+
+  // A message shown before and not here is newer than one that is
+  // here: "the newest" would then be false (above all while the place
+  // is held).
+  const passed = oldestShown !== null && returned.some(entry =>
+    !entry.fresh && entry.time !== null && entry.time > oldestShown!
+  );
+
+  const older = olderCall !== null
     ? (shown === 0
         ? "The newest messages were shown to you before, and more " +
           "arrived than fit in one answer. "
-        : "More arrived than fit in one answer: only the newest " +
-          "are here. ") +
+        : passed
+          ? "More arrived than fit in one answer: only the newest of " +
+            "those you were not shown yet are here. "
+          : "More arrived than fit in one answer: only the newest " +
+            "are here. ") +
       "For the older ones call recent_messages with since " +
-      iso(since) +
-      (oldest === null
-        ? " and until set to the time of the oldest message below."
-        : ` and until ${iso(oldest)}.`)
+      olderCall.since +
+      ", until " +
+      (olderCall.until ??
+        "set to one second after the time of the oldest message below") +
+      (input.includeFromMe
+        ? `, limit ${MAX_LIMIT} and include_from_me true.`
+        : ` and limit ${MAX_LIMIT}.`) +
+      // That call can be cut too: the bridge returns the newest, so
+      // only an earlier until reaches the rest.
+      " While that answer says truncated is true, call again with the " +
+      "same arguments, but until set to one second after the oldest " +
+      "message in that answer, in any chat. If that would not change " +
+      `until, more than ${MAX_LIMIT} messages share one second: take ` +
+      "one second off until instead, and tell the user that " +
+      "list_messages has the rest of that second. Stop when until is " +
+      "not after since. A few messages you already have may come again."
     : null;
 
   const structured = {
@@ -1014,17 +1593,13 @@ export async function whatsNew(
     first_look: firstLook,
     places_lost: firstLook && store.placesLost,
     repeated,
-    place_moved: next !== null,
+    place_moved: next !== null && !settling,
     place: next !== null
       ? iso(next)
       : last === null ? null : iso(last.place),
     truncated,
-    older: truncated
-      ? {
-          since: iso(since),
-          until: oldest === null ? null : iso(oldest)
-        }
-      : null,
+    ...(settling ? { settling: true } : {}),
+    older: olderCall,
     total,
     messages: list
   };
@@ -1053,11 +1628,16 @@ export async function whatsNew(
     const same =
       written !== null &&
       written.place === next &&
-      written.previous === since &&
+      written.previous === previous &&
+      written.before === before &&
       ended - written.at < AT_REFRESH_SECONDS &&
       ended >= written.at &&
       written.seen.length === seen.length &&
-      written.seen.every((hash, index) => hash === seen[index]);
+      written.seen.every((hash, index) => hash === seen[index]) &&
+      written.times !== undefined &&
+      written.times.every(
+        (time, index) => time === remembered[index]?.[1]
+      );
 
     // The place first: it is kept in memory even when the write to
     // disk fails. Then the slot that was given up.
@@ -1065,11 +1645,11 @@ export async function whatsNew(
       if (!same) {
         store.set(scope, reader, {
           place: next,
-          // For a repeated look this is the start of the look it
-          // repeats, so repeat can be asked again.
-          previous: since,
+          previous,
+          ...(before === undefined ? {} : { before }),
           at: ended,
-          seen
+          seen,
+          times: remembered.map(([, time]) => time)
         });
       }
     } catch (error) {
@@ -1079,7 +1659,7 @@ export async function whatsNew(
 
     if (slot.giveUp !== null) {
       try {
-        store.remove(scope, slot.giveUp);
+        store.remove(scope, slot.giveUp, link !== undefined);
       } catch (error) {
         failures++;
         logFailure(error);
@@ -1095,8 +1675,9 @@ export async function whatsNew(
     reader,
     firstLook,
     repeated,
-    placeMoved: next !== null,
+    placeMoved: next !== null && !settling,
     truncated,
+    ...(settling ? { settling: true } : {}),
     ...(cancelled ? { cancelled: true } : {})
   }));
 
@@ -1111,13 +1692,24 @@ export async function whatsNew(
 
     older,
 
+    held !== null
+      ? `${SETTLING_WORDS[held]}: older messages can still arrive, and ` +
+        "your next call shows what has arrived by then."
+      : null,
+
     next !== null
-      ? `Your place is now ${iso(next)}.`
+      ? settling
+        ? `Your place stays at ${iso(next)} for now: what you were ` +
+          "shown is left out next time."
+        : `Your place is now ${iso(next)}.`
       : input.peek
         ? "Your place was not moved (peek)."
         : !slot.free
-          ? `Your place was not kept: this account already has ` +
-            `${MAX_READERS} readers.`
+          ? link
+            ? `Your place was not kept: this link already has ` +
+              `${MAX_LINK_READERS} readers.`
+            : `Your place was not kept: this account already has ` +
+              `${MAX_READERS} readers.`
           : "Your place was not moved.",
 
     saved === false
@@ -1129,6 +1721,27 @@ export async function whatsNew(
     slot.giveUp !== null && next !== null
       ? `The reader "${slot.giveUp}" had not looked for 30 days and ` +
         "gave up its place for this one."
+      : null,
+
+    cameBack
+      ? `The reader "${reader}" had not looked for more than 30 days ` +
+        "and its place was given up. So this look starts at " +
+        `${iso(since)}, not where the reader stopped: messages in ` +
+        "between are not shown here, and recent_messages with a time " +
+        "has them."
+      : null,
+
+    link && firstLook && reader !== link.name
+      ? store.readers(scope).length > 0
+        ? `Readers of the link "${link.name}" with a place: ` +
+          `${store.readers(scope).join(", ")}.`
+        : `No reader of the link "${link.name}" has a place yet.`
+      : null,
+
+    // The first history of a new link can still be on its way.
+    firstLook
+      ? "If WhatsApp was linked a short time ago, older chats may still " +
+        "be loading: recent_messages with a time finds them later."
       : null
   ];
 

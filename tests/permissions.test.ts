@@ -7,6 +7,7 @@ import {
   isToolAllowed,
   filterTools,
   getAllowedTools,
+  capPermission,
 } from "../src/permissions.js";
 
 import {
@@ -170,4 +171,38 @@ test("Invalid permission level is rejected", () => {
       },
     ]);
   });
+});
+
+test("The cap of two levels is the lower one, and never above either", () => {
+  const rank = { core: 0, extended: 1, full: 2 };
+
+  // All nine pairs, written out.
+  const pairs = [
+    ["core", "core", "core"],
+    ["core", "extended", "core"],
+    ["core", "full", "core"],
+    ["extended", "core", "core"],
+    ["extended", "extended", "extended"],
+    ["extended", "full", "extended"],
+    ["full", "core", "core"],
+    ["full", "extended", "extended"],
+    ["full", "full", "full"]
+  ] as const;
+
+  assert.equal(pairs.length, 9);
+
+  for (const [account, link, wanted] of pairs) {
+    const got = capPermission(account, link);
+
+    assert.equal(got, wanted, `${account}, ${link}`);
+    assert.ok(rank[got!] <= rank[account], `${account}, ${link}`);
+    assert.ok(rank[got!] <= rank[link], `${account}, ${link}`);
+  }
+});
+
+test("The cap of a level that is not one allows nothing", () => {
+  const unknown = "admin" as unknown as "full";
+
+  assert.equal(capPermission(unknown, "full"), null);
+  assert.equal(capPermission("full", unknown), null);
 });
