@@ -1,7 +1,9 @@
 name: ci
 
+# A push of a tag starts no second run: the commit of a tag is on main.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:

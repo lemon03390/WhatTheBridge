@@ -451,7 +451,7 @@ docker_trouble() {
 }
 
 cmd_init() {
-    [ $# -ge 1 ] && [ $# -le 2 ] || usage
+    if [ $# -lt 1 ] || [ $# -gt 2 ]; then usage; fi
 
     origin=$1
     # Reading only, unless the person asks for more.
@@ -932,7 +932,7 @@ show_ceiling() { # account link
 }
 
 cmd_link_add() {
-    [ $# -ge 1 ] && [ $# -le 2 ] || usage
+    if [ $# -lt 1 ] || [ $# -gt 2 ]; then usage; fi
 
     name=$1
     # Reading only, unless the person asks for more.
@@ -1219,7 +1219,7 @@ check_reader_words() { # link [reader]
 # A running Gateway holds the places in memory and would write them back:
 # it is stopped for the change.
 cmd_readers_forget() {
-    [ $# -ge 1 ] && [ $# -le 2 ] || usage
+    if [ $# -lt 1 ] || [ $# -gt 2 ]; then usage; fi
 
     check_reader_words "$@"
     need_setup
