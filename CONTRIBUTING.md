@@ -21,6 +21,9 @@ rehearsal.
 
 A change of behaviour comes with a test that fails without it.
 
+`server.json` in the root is what the official MCP Registry reads about
+this project; its version follows the release.
+
 ## How a change gets in
 
 This repository is made by an export from a repository that is not

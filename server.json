@@ -1,0 +1,9 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.lemon03390/whatthebridge",
+  "title": "WhatTheBridge",
+  "description": "Self-hosted gateway: ask what you missed on WhatsApp; it keeps each assistant's place. Unofficial.",
+  "version": "0.8.0",
+  "repository": { "url": "https://github.com/lemon03390/WhatTheBridge", "source": "github" },
+  "websiteUrl": "https://github.com/lemon03390/WhatTheBridge#readme"
+}
